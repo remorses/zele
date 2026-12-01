@@ -36,7 +36,7 @@ import {
   ZeleShSignedOutError,
 } from './api-utils.js'
 import { isGmailId } from './gmail-link.js'
-import { ImapSmtpClient, imapTlsOptions, tlsSocketOptions } from './imap-smtp-client.js'
+import { ImapSmtpClient, createImapConnection, imapTlsOptions, tlsSocketOptions } from './imap-smtp-client.js'
 import { DEFAULT_ZELE_API_URL, ZeleShApi, ZeleShClient, resolveZeleApiUrl } from './zele-sh-client.js'
 import { CloudflareMailClient, type CloudflareAccess } from './cloudflare-client.js'
 import { createCloudflare, refreshCloudflareTokens, tokensExpired, type CloudflareAccountTokens } from './cloudflare-api.js'
@@ -482,9 +482,8 @@ export async function loginImap(
   }
 
   // Test IMAP connection
-  const { ImapFlow } = await import('imapflow')
   const imapTls = imapTlsOptions({ ca, insecure }, imapHost)
-  const testClient = new ImapFlow({
+  const testClient = createImapConnection({
     host: imapHost,
     port: imapPort,
     secure: tls,
@@ -500,6 +499,7 @@ export async function loginImap(
     },
     catch: (err) => new AuthError({ email, reason: `IMAP connection failed: ${String(err)}` }),
   })
+  testClient.close()
   if (imapTest instanceof Error) return imapTest
 
   // Configure SMTP if provided
@@ -627,8 +627,7 @@ export async function loginMicrosoft(
     oauth,
   }
 
-  const { ImapFlow } = await import('imapflow')
-  const testClient = new ImapFlow({
+  const testClient = createImapConnection({
     host: OUTLOOK_IMAP_HOST,
     port: 993,
     secure: true,
@@ -642,6 +641,7 @@ export async function loginMicrosoft(
     },
     catch: (err) => new AuthError({ email, reason: `IMAP XOAUTH2 failed: ${String(err)}` }),
   })
+  testClient.close()
   if (imapTest instanceof Error) return imapTest
 
   const nodemailer = await import('nodemailer')

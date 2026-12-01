@@ -10,6 +10,52 @@ import {
 } from './imap-smtp-client.js'
 import type { FetchMessageObject } from 'imapflow'
 import { buildOutgoingMime } from './email-utils.js'
+import net from 'node:net'
+import { ApiError } from './api-utils.js'
+
+test('IMAP socket errors become retryable operation errors without escaping the client', async () => {
+  const sockets = new Set<net.Socket>()
+  const server = net.createServer((socket) => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+    socket.on('error', () => {})
+    socket.write('* PREAUTH [CAPABILITY IMAP4rev1] Test server ready\r\n')
+    let buffer = ''
+    socket.on('data', (data) => {
+      buffer += data.toString()
+      while (buffer.includes('\r\n')) {
+        const end = buffer.indexOf('\r\n')
+        const line = buffer.slice(0, end)
+        buffer = buffer.slice(end + 2)
+        const [tag, command] = line.split(' ')
+        if (command === 'CAPABILITY') socket.write('* CAPABILITY IMAP4rev1\r\n')
+        socket.write(`${tag} OK done\r\n`)
+      }
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address() as net.AddressInfo
+  const client = new ImapSmtpClient({
+    account: { email: 'reader@example.com', appId: 'imap_smtp', accountType: 'imap_smtp', capabilities: [] },
+    loadCredentials: async () => ({
+      imap: { host: '127.0.0.1', port: address.port, tls: false, user: 'reader', password: 'test' },
+    }),
+  })
+  try {
+    const result = await client['withImap'](async (connection) => {
+      const pending = connection.list()
+      // Real socket failure while an IMAP command is in flight, as in the watch crash.
+      connection.socket.destroy(Object.assign(new Error('address not available'), { code: 'EADDRNOTAVAIL' }))
+      return pending
+    })
+    expect(result).toBeInstanceOf(ApiError)
+    // A fresh connection must still work after the failed operation.
+    expect(await client['withImap']((connection) => connection.list())).toEqual([])
+  } finally {
+    for (const socket of sockets) socket.destroy()
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
+  }
+})
 
 describe('IMAP MIME body decoding', () => {
   const client = new ImapSmtpClient({

@@ -80,6 +80,16 @@ export function imapTlsOptions(creds: { ca?: string; insecure?: boolean }, host:
   return { ...tls, servername: undefined }
 }
 
+export function createImapConnection(options: NonNullable<ConstructorParameters<typeof ImapFlow>[0]>): ImapFlow {
+  const client = new ImapFlow(options)
+  // Socket errors also arrive as events; catching command promises alone cannot prevent a crash.
+  client.on('error', (error: Error) => {
+    console.warn(`# IMAP connection failed for ${options.host}: ${error.message}`, error)
+    client.close()
+  })
+  return client
+}
+
 /** Parse a threadId in the format "FOLDER:UID" back to folder + uid. */
 function parseThreadId(threadId: string): { folder: string; uid: number } {
   const idx = threadId.lastIndexOf(':')
@@ -413,7 +423,7 @@ export class ImapSmtpClient {
       ? { user: creds.imap.user, accessToken: creds.oauth.accessToken }
       : { user: creds.imap.user, pass: creds.imap.password }
     const tls = imapTlsOptions(creds.imap, creds.imap.host)
-    return new ImapFlow({
+    return createImapConnection({
       host: creds.imap.host,
       port: creds.imap.port,
       secure: creds.imap.tls,
@@ -471,10 +481,14 @@ export class ImapSmtpClient {
     }
     if (client instanceof Error) return client
     const connectResult = await imapBoundary(this.account.email, () => client.connect())
-    if (connectResult instanceof Error) return connectResult
+    if (connectResult instanceof Error) {
+      client.close()
+      return connectResult
+    }
 
     const result = await imapBoundary(this.account.email, () => fn(client))
     await client.logout().catch(() => {})
+    client.close()
     return result
   }
 
