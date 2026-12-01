@@ -39,7 +39,15 @@ Sending to **arbitrary recipients requires Workers Paid**. Workers Free permits 
 
 ## One account per domain
 
-**`hello@example.com` is the default From address**, not a separate inbox for each recipient. One zele account lists all messages received for the configured domain. Use `--address tommy` or `--address tommy@example.com` to change the default address.
+**One account, one mailbox per address.** Mail is filed under the address it was delivered to (the SMTP envelope recipient, never the To header), so every catch-all alias gets its own mailbox. `hello@example.com` is the default From address; use `--address tommy` or `--address tommy@example.com` to change it.
+
+```bash
+zele mail list --account alice@example.com   # only alice: reads one R2 prefix
+zele mail list --account example.com         # every mailbox, merged newest first
+zele domain status example.com               # lists the mailboxes that have mail
+```
+
+No `--account` works like `--account example.com`. An address selects its mailbox even without a routing rule of its own, so you can read catch-all aliases. When another connected account has the exact same email, that account wins.
 
 At the **zone apex**, setup enables catch-all by default. Existing literal address rules take precedence over catch-all. An enabled catch-all that sends elsewhere causes a conflict instead of being replaced. Subdomains use an address rule for `--address`, not a catch-all.
 
@@ -112,7 +120,7 @@ On a **second machine**, install the same or a newer zele and run setup with the
 
 ## Mail commands and limits
 
-**Core mail commands work** with `--account hello@example.com`: list, read, search, send, reply, forward, archive, trash, untrash, attachment list/get, and watch. `--from` can select any address on the domain. A reply goes out from the address the original message was **delivered to** (the SMTP envelope recipient Cloudflare reports), or from the address a Sent message was sent from. The To header is never used for this, because the sender controls it. Messages stored by an older Worker have no envelope fields; replies to them use the default From address.
+**Core mail commands work** with `--account hello@example.com`: list, read, search, send, reply, forward, archive, trash, untrash, attachment list/get, and watch. New mail goes out as the selected address and its Sent copy is filed in that mailbox; with `--account example.com` that is the default address. `--from` can set any address on the domain as the From header, but the Sent copy stays in the selected mailbox. Replies and forwards go out as the **mailbox of the original message**: the address it was delivered to, or the address a Sent message was filed under. The To header is never used for this, because the sender controls it.
 
 ```bash
 zele mail search invoice --account hello@example.com
@@ -132,15 +140,22 @@ zele mail watch --account hello@example.com --filter invoice --timeout 600
 
 There is no body search, date, unread, or Boolean operator support. Other operators count as plain text. `mail search` checks the inbox. Use `mail list --folder <folder> --filter <text>` for another folder.
 
-**Filters run in the CLI, not in R2.** R2 lists keys by prefix only, so each call reads 100 messages of the folder and zele filters their key index. A filtered request stops after about 1,000 messages and returns a `--page` token that resumes right after the last message checked, so no match is skipped. A rare match in a big folder can take several pages.
+**Filters run in the CLI, not in R2.** R2 lists keys by prefix only, so each call reads 100 messages of one mailbox folder and zele filters their key index. A filtered request stops after about 1,000 messages per mailbox and returns a `--page` token that resumes right after the last message checked, so no match is skipped. A rare match in a big folder can take several pages.
 
-**There are no unread flags, stars, spam folders, drafts, labels, Gmail filters, or calendars.** Each stored message is one list item, not an aggregated conversation. Available folders are `inbox`, `sent`, `archive`, and `trash`. Archive and trash download, upload, and delete an object. IDs look like `inbox:<stamp>`. The stamp never changes, so an ID from before a move still works: zele checks the folder in the ID first, then the other folders (up to three more list calls). Lists show the current folder. Trash has no automatic expiry.
+| Selection | R2 list calls per page |
+| --- | --- |
+| `--account alice@example.com` | 1 (unfiltered) or up to 10 (filtered), only under `example.com/alice/` |
+| `--account example.com` | 1 to find the mailboxes, then the above for each mailbox |
 
-**Watch polls R2** every 15 seconds by default. Each poll lists the newest messages until it reaches ones it already saw, usually one call whatever the filter, and re-checks the last minute so a message stored a moment late is not missed. It is not a durable event log: mail moved out of the folder between polls is not reported. Cloudflare API rate limits apply to mail reads, moves, setup, and watch. Increase `--interval` when needed. A send with an uncertain outcome must not be retried automatically. A failed Sent copy after acceptance is a warning, not permission to resend.
+A domain-wide page merges the mailboxes by time. Its token is a timestamp, so the next page resumes every mailbox at the same point. `deliveredto:` skips mailboxes that cannot match before listing them.
+
+**There are no unread flags, stars, spam folders, drafts, labels, Gmail filters, or calendars.** Each stored message is one list item, not an aggregated conversation. Available folders are `inbox`, `sent`, `archive`, and `trash`. Archive and trash download, upload, and delete an object. IDs look like `alice:inbox:<stamp>`. Mailbox and stamp never change, so an ID from before a move still works: zele checks the folder in the ID first, then the other folders of the same mailbox (up to three more list calls). An ID never resolves in another mailbox. Lists show the current folder. Trash has no automatic expiry.
+
+**Watch polls R2** every 15 seconds by default. Each poll lists the newest messages of each watched mailbox until it reaches ones it already saw, usually one call per mailbox whatever the filter (plus one call to find new mailboxes when watching the whole domain), and re-checks the last minute so a message stored a moment late is not missed. It is not a durable event log: mail moved out of the folder between polls is not reported. Cloudflare API rate limits apply to mail reads, moves, setup, and watch. Increase `--interval` when needed. A send with an uncertain outcome must not be retried automatically. A failed Sent copy after acceptance is a warning, not permission to resend.
 
 ### R2 storage format
 
-**One bucket and Worker serve all configured domains** in a Cloudflare account. Raw messages use keys like `<domain>/<folder>/<stamp>.<index>`. The timestamp counts down so listings put newest mail first. The base64url index is JSON with the fields lists and filters need, so listing never downloads bodies:
+**One bucket and Worker serve all configured domains** in a Cloudflare account. Raw messages use keys like `<domain>/<mailbox>/<folder>/<stamp>.<index>`. `<mailbox>` is the lowercased local part of the address, with any byte outside `a-z 0-9 . _ + -` written as `%XX`, so `a/b@example.com` becomes `a%2Fb`. Received mail uses the SMTP envelope recipient, Sent copies the selected address. The Worker rejects a local part longer than 192 encoded characters instead of storing it. The timestamp counts down so listings put newest mail first. The base64url index is JSON with the fields lists and filters need, so listing never downloads bodies:
 
 | Field | Source | Notes |
 | --- | --- | --- |
@@ -149,7 +164,7 @@ There is no body search, date, unread, or Boolean operator support. Other operat
 | `rt` | SMTP RCPT TO (received mail) | the address on your domain that got the message |
 | `mf` | SMTP MAIL FROM | received: the sender's bounce address, not verified; Sent copies: your From address |
 
-R2 keys hold 1,024 bytes, so the index is at most 800 characters. Envelope addresses are never cut; long headers are cut in listings and search, while the raw message remains intact. The REST API cannot write custom metadata, which is why the index lives in the key and survives moves. Encoding is not encryption; anyone with access to object names can decode those fields.
+R2 keys hold 1,024 bytes, so the index gets what the key has left after the longest folder name. Envelope addresses are never cut, only dropped when a very long domain and mailbox leave no room; long headers are cut in listings and search, while the raw message remains intact. The REST API cannot write custom metadata, which is why the index lives in the key and survives moves. Encoding is not encryption; anyone with access to object names can decode those fields.
 
 ## Stop receiving or remove mail
 

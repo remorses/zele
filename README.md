@@ -171,7 +171,8 @@ Inboxes work like any other account: `mail list`, `read`, `search` (`from:`, `to
 
 ```bash
 zele domain setup example.com                  # hello@example.com, catch-all at the zone apex
-zele mail list --account hello@example.com
+zele mail list --account example.com           # every address on the domain
+zele mail list --account alice@example.com     # only alice's mailbox
 zele mail send --account hello@example.com --to bob@example.org --subject Hi --body Hello
 zele mail send --account hello@example.com --from billing@example.com --to bob@example.org --subject Invoice --body Hello
 ```
@@ -185,7 +186,7 @@ Setup signs in to Cloudflare in the browser (OAuth, no API token to copy), then 
 | Email Sending | onboards the domain (DKIM, SPF and bounce records) |
 | Email Routing | configures receiving DNS and routes mail to the Worker |
 | Worker `zele-domain-mail` | stores incoming mail in R2 through an email handler, with no mailbox HTTP API or shared secret |
-| R2 bucket `zele-domain-mail` | the mailbox: `<domain>/<folder>/<stamp>.<index>` |
+| R2 bucket `zele-domain-mail` | one mailbox per address: `<domain>/<mailbox>/<folder>/<stamp>.<index>` |
 
 **We do not receive or see your custom-domain emails through this architecture.** The CLI calls Cloudflare directly. There is no zele-operated mail proxy or storage. Messages still travel between Cloudflare and external senders or recipients, and the CLI downloads mail to your computer to read it. An agent that runs zele can see the output you give it. This differs from the hosted `@zele.sh` service above.
 
@@ -193,7 +194,7 @@ Setup signs in to Cloudflare in the browser (OAuth, no API token to copy), then 
 
 **Requirements:** an active Cloudflare DNS zone, R2 enabled in the dashboard, and Workers Paid to send to arbitrary recipients. Workers Free sends only to verified addresses. If the domain's MX records point to another mail provider (for example Google Workspace), setup stops before it changes anything, so your existing mail keeps working. Use a subdomain with no MX records instead, for example `zele domain setup mail.example.com`.
 
-Each domain has **one account** with a combined mailbox. The default From address is `hello@<domain>`; `--address tommy` changes it. Catch-all is the default at the zone apex. Subdomains receive only `--address`. Use `--no-catch-all` to select address-only routing at the apex. Existing literal routing rules still take precedence.
+Each domain has **one account** and **one mailbox per address**. Received mail is filed under its SMTP envelope recipient, so a catch-all alias gets its own mailbox. `--account alice@<domain>` reads, sends and files Sent copies as alice, and only lists alice's R2 prefix. `--account <domain>`, or no `--account`, lists every mailbox merged newest first; `zele domain status` shows which mailboxes exist. Replies and forwards always go out as the message's mailbox. The default From address is `hello@<domain>`; `--address tommy` changes it. Catch-all is the default at the zone apex. Subdomains receive only `--address`. Use `--no-catch-all` to select address-only routing at the apex. Existing literal routing rules still take precedence.
 
 ```bash
 zele domain setup mail.example.com --address support

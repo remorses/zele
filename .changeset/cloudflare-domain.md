@@ -19,7 +19,8 @@ zele mail send --account hello@example.com --to bob@example.org --subject Hi --b
 
 Custom-domain accounts support list, read, search, send, reply, forward, archive, trash, attachments and watch. Unread, stars, spam, drafts and labels are not available.
 
-- Search and watch filters support `from:`, `to:`, `subject:`, `deliveredto:` and plain words. Lists show `delivered_to`, the alias that received each message.
+- One mailbox per address. Mail is filed under the address it was delivered to (SMTP envelope), so catch-all aliases get their own mailbox. `--account alice@example.com` lists only alice's mailbox and sends and files Sent copies as alice; `--account example.com` or no `--account` lists every mailbox merged newest first. `zele domain status` shows the mailboxes. Replies and forwards go out as the message's mailbox.
+- Search and watch filters support `from:`, `to:`, `subject:`, `deliveredto:` and plain words. Lists show `delivered_to`, the address that received each message.
 - Filtered lists read 100 messages per R2 call and page with a token that never skips matches. Watch usually needs one call per poll, whatever the filter.
 - Message IDs keep working after archive or trash.
 
