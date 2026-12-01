@@ -143,6 +143,12 @@ export class ApiError extends errore.createTaggedError({
   message: 'API call failed: $reason',
 }) {}
 
+/** A lost acknowledgement is not evidence that a non-idempotent send failed. */
+export class SendUncertainError extends errore.createTaggedError({
+  name: 'SendUncertainError',
+  message: 'Delivery is uncertain for $reference. The server may have accepted the message. Do not resend automatically. Check Sent and confirm delivery before deciding whether to send again.',
+}) {}
+
 /** Returned when a SQLite/Drizzle call fails. */
 export class DbError extends errore.createTaggedError({
   name: 'DbError',
