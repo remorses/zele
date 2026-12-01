@@ -1,0 +1,643 @@
+// Bring your own Cloudflare: zele mail on a custom domain, hosted in the user's own account.
+//
+//   zele CLI ──OAuth PKCE──► dash.cloudflare.com/oauth2 (public client, no secret)
+//            ──Bearer─────► api.cloudflare.com (cloudflare SDK)
+//                             zones · email/sending · email/routing · r2 · workers/scripts
+//
+//   sender MTA ─► Email Routing ─► zele-domain-mail Worker ─► R2 <domain>/inbox/<stamp>.<index>
+//   zele mail send ─► email/sending/send_raw ─► recipient, copy ─► R2 <domain>/sent/<stamp>.<index>
+//
+// Setup is idempotent: it finds existing resources by fixed names plus an ownership
+// marker (the ZELE_WORKER_VERSION binding, the .zele object), so running it again on
+// another machine or after a zele update only changes what is missing or outdated.
+// Mail never lives locally: the R2 bucket is the mailbox, sqlite only keeps tokens.
+
+import type Cloudflare from 'cloudflare'
+import * as errore from 'errore'
+import {
+  ApiError,
+  CloudflareApiError,
+  CloudflareAuthError,
+  CloudflareConflictError,
+  DomainNotActiveError,
+  DomainNotOnCloudflareError,
+  WorkerNewerError,
+} from './api-utils.js'
+import { createPkce, waitForOAuthCode, type BrowserAuthOptions, type LoopbackRedirect } from './oauth-callback-server.js'
+
+// ---------------------------------------------------------------------------
+// Names and versions
+// ---------------------------------------------------------------------------
+
+/** One Worker and one bucket per Cloudflare account, shared by all zele domains in it. */
+export const WORKER_NAME = 'zele-domain-mail'
+export const BUCKET_NAME = 'zele-domain-mail'
+/** Written to the bucket on creation. A same-named bucket without it is not ours. */
+const BUCKET_MARKER_KEY = '.zele'
+/** Bump only when WORKER_JS changes. Setup redeploys older Workers and refuses to downgrade newer ones. */
+export const WORKER_VERSION = 2
+const WORKER_VERSION_BINDING = 'ZELE_WORKER_VERSION'
+const WORKER_COMPATIBILITY_DATE = '2026-11-01'
+
+/** Stamps count down from this, so a lexicographic R2 list returns the newest mail first. */
+const MAX_STAMP_MS = 9_999_999_999_999
+const STAMP_DIGITS = 13
+
+/**
+ * List fields of a message, kept in its R2 key: <domain>/<folder>/<stamp>.<index>.
+ * The REST API cannot write custom metadata, so the key is the only index that both
+ * the Worker and the CLI can write, and that survives moves between folders.
+ * Values are raw header values (RFC 2047 words stay encoded); the CLI decodes them.
+ */
+export type KeyIndex = { f?: string; t?: string; c?: string; s?: string; r?: string; m?: 1 }
+
+/**
+ * Builds the key index from header lookups. Self-contained: WORKER_JS embeds its source.
+ * R2 keys hold 1024 bytes, so long fields are cut until the base64url text fits.
+ */
+export function encodeKeyIndex(get: (name: string) => string | null | undefined): string {
+  const MAX_INDEX_CHARS = 800
+  const MAX_FIELD_CHARS = 200
+  const clean = (name: string) => (get(name) ?? '').replace(/\s+/g, ' ').trim().slice(0, MAX_FIELD_CHARS)
+  const index: Record<string, string | number> = { f: clean('from'), t: clean('to'), c: clean('cc'), s: clean('subject'), r: clean('in-reply-to') }
+  if (/multipart\/mixed/i.test(get('content-type') ?? '')) index.m = 1
+  const encode = () => {
+    const json = JSON.stringify(Object.fromEntries(Object.entries(index).filter(([, value]) => value !== '')))
+    let binary = ''
+    for (const byte of new TextEncoder().encode(json)) binary += String.fromCharCode(byte)
+    return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')
+  }
+  let encoded = encode()
+  for (const field of ['c', 't', 's', 'r', 'f']) {
+    if (encoded.length <= MAX_INDEX_CHARS) break
+    const value = String(index[field] ?? '')
+    index[field] = value.slice(0, Math.max(0, value.length - Math.ceil((encoded.length - MAX_INDEX_CHARS) * 0.75) - 4))
+    encoded = encode()
+  }
+  return encoded
+}
+
+export function decodeKeyIndex(encoded: string): KeyIndex {
+  const json = Buffer.from(encoded, 'base64url').toString('utf8')
+  const parsed = errore.try(() => JSON.parse(json) as KeyIndex)
+  return parsed instanceof Error ? {} : parsed
+}
+
+// The Worker has only an email() handler: no fetch handler, no workers.dev URL, no secret.
+// It reuses encodeKeyIndex's source, so the Worker and the CLI write the same keys.
+export const WORKER_JS = `// zele-domain-mail: stores every routed email in R2. Managed by zele, see: zele domain status
+const MAX_STAMP_MS = 9999999999999
+${encodeKeyIndex.toString()}
+
+export default {
+  async email(message, env) {
+    const domain = message.to.split('@').pop().toLowerCase()
+    const stamp = String(MAX_STAMP_MS - Date.now()).padStart(13, '0') + '-' + crypto.randomUUID().slice(0, 8)
+    const index = encodeKeyIndex((name) => message.headers.get(name))
+    const raw = await new Response(message.raw).arrayBuffer()
+    await env.MAIL.put(domain + '/inbox/' + stamp + '.' + index, raw, {
+      httpMetadata: { contentType: 'message/rfc822' },
+      customMetadata: { v: env.ZELE_WORKER_VERSION },
+    })
+  },
+}
+`
+
+// ---------------------------------------------------------------------------
+// OAuth (PKCE public client registered in zele's Cloudflare account)
+// ---------------------------------------------------------------------------
+
+// TODO: make the client public (needs a TXT record on zele.sh for domain verification).
+// Private clients only work for members of the account that owns them.
+// https://developers.cloudflare.com/fundamentals/oauth/create-an-oauth-client/#private-and-public-clients
+export const CLOUDFLARE_CLIENT_ID = 'b069469b434a570ab6e591f07d1a04d3'
+const AUTHORIZE_URL = 'https://dash.cloudflare.com/oauth2/auth'
+const TOKEN_URL = 'https://dash.cloudflare.com/oauth2/token'
+/** The only redirect URI registered on the client: Cloudflare does not accept random loopback ports. */
+const CLOUDFLARE_REDIRECT: LoopbackRedirect = { host: 'localhost', port: 8089 }
+/** Minimum scopes. zone-settings.write is only needed to turn on Email Routing DNS. */
+export const CLOUDFLARE_SCOPES = [
+  'zone.read',
+  'zone-settings.write',
+  'email-routing-rule.write',
+  'email-sending.write',
+  'workers-scripts.write',
+  'workers-r2.write',
+  'offline_access',
+]
+const TOKEN_REQUEST_TIMEOUT_MS = 30_000
+const DEFAULT_TOKEN_LIFETIME_S = 3600
+/** Refresh this long before expiry, so a token never expires in the middle of a command. */
+const TOKEN_EXPIRY_MARGIN_MS = 60_000
+
+export interface CloudflareTokens {
+  accessToken: string
+  refreshToken: string
+  /** Epoch ms. */
+  expiresAt: number
+  scope: string
+}
+
+/** Stored in Account.tokens for cloudflare accounts. accountId and zoneId cache setup's lookups. */
+export interface CloudflareAccountTokens extends CloudflareTokens {
+  domain: string
+  accountId: string
+  zoneId: string
+  /** The zone apex, e.g. example.com for mail.example.com. Missing in rows saved before it existed. */
+  zoneName?: string
+}
+
+export function tokensExpired(tokens: CloudflareTokens): boolean {
+  return tokens.expiresAt - TOKEN_EXPIRY_MARGIN_MS <= Date.now()
+}
+
+async function tokenRequest({ body, domain }: { body: Record<string, string>; domain: string }): Promise<CloudflareTokens | CloudflareAuthError | ApiError> {
+  const res = await fetch(TOKEN_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ ...body, client_id: CLOUDFLARE_CLIENT_ID }),
+    signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
+  }).catch((cause) => new ApiError({ reason: `Cloudflare token request failed: ${String(cause)}`, cause }))
+  if (res instanceof Error) return res
+  const json = await (res.json() as Promise<Record<string, unknown>>).catch(
+    (cause) => new ApiError({ reason: `Invalid Cloudflare token response (HTTP ${res.status})`, cause }),
+  )
+  if (json instanceof Error) return json
+  if (!res.ok || typeof json.access_token !== 'string') {
+    const reason = String(json.error_description ?? json.error ?? `HTTP ${res.status}`)
+    return new CloudflareAuthError({ domain, reason })
+  }
+  return {
+    accessToken: json.access_token,
+    refreshToken: typeof json.refresh_token === 'string' ? json.refresh_token : body.refresh_token ?? '',
+    expiresAt: Date.now() + Number(json.expires_in ?? DEFAULT_TOKEN_LIFETIME_S) * 1000,
+    scope: String(json.scope ?? ''),
+  }
+}
+
+/** Browser consent, then code exchange. Each login is a separate grant with its own refresh token chain. */
+export async function loginCloudflare({ domain, options }: { domain: string; options: BrowserAuthOptions }) {
+  const pkce = createPkce()
+  const grant = await waitForOAuthCode({
+    buildAuthUrl: ({ redirectUri, state }) => {
+      const url = new URL(AUTHORIZE_URL)
+      url.search = new URLSearchParams({
+        response_type: 'code',
+        client_id: CLOUDFLARE_CLIENT_ID,
+        redirect_uri: redirectUri,
+        scope: CLOUDFLARE_SCOPES.join(' '),
+        state,
+        code_challenge: pkce.challenge,
+        code_challenge_method: 'S256',
+      }).toString()
+      return url.toString()
+    },
+    redirect: CLOUDFLARE_REDIRECT,
+    loginCommand: `zele domain setup ${domain}`,
+    provider: 'Cloudflare',
+    ...options,
+  })
+  if (grant instanceof Error) return grant
+  return tokenRequest({
+    domain,
+    body: { grant_type: 'authorization_code', code: grant.code, redirect_uri: grant.redirectUri, code_verifier: pkce.verifier },
+  })
+}
+
+/** Cloudflare rotates refresh tokens: the caller must save the returned pair. */
+export function refreshCloudflareTokens({ refreshToken, domain }: { refreshToken: string; domain: string }) {
+  return tokenRequest({ domain, body: { grant_type: 'refresh_token', refresh_token: refreshToken } })
+}
+
+// ---------------------------------------------------------------------------
+// SDK boundary
+// ---------------------------------------------------------------------------
+
+/** Lazy: the SDK takes ~100 ms to load, and only cloudflare accounts need it. */
+export async function createCloudflare({ accessToken }: { accessToken: string }): Promise<Cloudflare> {
+  const { default: CloudflareSdk } = await import('cloudflare')
+  return new CloudflareSdk({ apiToken: accessToken })
+}
+
+type SdkError = { status?: number; errors?: Array<{ code?: number; message?: string }>; message?: string }
+
+const HTTP_UNAUTHORIZED = 401
+const HTTP_FORBIDDEN = 403
+const HTTP_NOT_FOUND = 404
+
+export function cloudflareStatus(err: unknown): number | undefined {
+  return (err as SdkError | undefined)?.status
+}
+
+/** Cloudflare error codes from an SDK error, e.g. 10208 for plan-restricted sends. */
+export function cloudflareErrorCodes(err: unknown): number[] {
+  return ((err as SdkError | undefined)?.errors ?? []).map((e) => e.code ?? 0)
+}
+
+/** Converts an SDK exception to a value. 401 means the token is dead, 403 a missing scope. */
+export function cloudflareError({ action, domain, err }: { action: string; domain: string; err: unknown }): CloudflareApiError | CloudflareAuthError {
+  const e = err as SdkError
+  const messages = (e?.errors ?? []).map((x) => x.message).filter(Boolean).join('; ')
+  const reason = messages || e?.message || String(err)
+  if (e?.status === HTTP_UNAUTHORIZED) {
+    return new CloudflareAuthError({ domain, reason, cause: err })
+  }
+  if (e?.status === HTTP_FORBIDDEN) {
+    return new CloudflareApiError({ action, reason: `permission denied (${reason}). Sign in again and allow every permission: zele domain setup ${domain}`, cause: err })
+  }
+  return new CloudflareApiError({ action, reason, cause: err })
+}
+
+/** The one place SDK promises turn into values. */
+export function cfCall<T>({ action, domain, run }: { action: string; domain: string; run: () => Promise<T> }) {
+  return run().catch((err: unknown) => cloudflareError({ action, domain, err }))
+}
+
+/** Like cfCall, but a 404 becomes null. */
+function cfFind<T>({ action, domain, run }: { action: string; domain: string; run: () => Promise<T> }) {
+  return run().catch((err: unknown) => (cloudflareStatus(err) === HTTP_NOT_FOUND ? null : cloudflareError({ action, domain, err })))
+}
+
+// ---------------------------------------------------------------------------
+// Setup steps. Each one is idempotent and reports what it did.
+// ---------------------------------------------------------------------------
+
+export interface ZoneInfo {
+  zoneId: string
+  zoneName: string
+  accountId: string
+}
+
+/** Finds the zone that holds the domain: the domain itself or a parent (mail.example.com is in example.com). */
+export async function findZone({ cf, domain }: { cf: Cloudflare; domain: string }) {
+  const labels = domain.split('.')
+  const candidates = labels.slice(0, -1).map((_, i) => labels.slice(i).join('.'))
+  for (const name of candidates) {
+    const page = await cfCall({ action: `zone lookup for ${name}`, domain, run: () => cf.zones.list({ name }) })
+    if (page instanceof Error) return page
+    const zone = page.result[0]
+    if (!zone) continue
+    if (zone.status !== 'active') {
+      return new DomainNotActiveError({ domain, status: zone.status ?? 'unknown', nameServers: zone.name_servers.join(' and ') })
+    }
+    const info: ZoneInfo = { zoneId: zone.id, zoneName: zone.name, accountId: zone.account.id ?? '' }
+    return info
+  }
+  return new DomainNotOnCloudflareError({ domain })
+}
+
+export type StepResult = 'created' | 'exists' | 'skipped' | `updated ${string}`
+
+/** Creates the bucket and its .zele marker, or checks that an existing bucket is ours. */
+export async function ensureBucket({ cf, accountId, domain }: { cf: Cloudflare; accountId: string; domain: string }): Promise<StepResult | CloudflareApiError | CloudflareConflictError | CloudflareAuthError> {
+  const bucket = await cfFind({ action: 'R2 bucket lookup', domain, run: () => cf.r2.buckets.get(BUCKET_NAME, { account_id: accountId }) })
+  if (bucket instanceof Error) return r2Hint(bucket)
+
+  if (bucket) {
+    const marker = await cfFind({
+      action: 'R2 bucket check',
+      domain,
+      run: () => cf.r2.buckets.objects.get(BUCKET_MARKER_KEY, { account_id: accountId, bucket_name: BUCKET_NAME }),
+    })
+    if (marker instanceof Error) return marker
+    if (marker) return 'exists'
+    const page = await cfCall({ action: 'R2 list', domain, run: () => cf.r2.buckets.objects.list(BUCKET_NAME, { account_id: accountId, per_page: 1 }) })
+    if (page instanceof Error) return page
+    if (page.result.length > 0) {
+      return new CloudflareConflictError({ resource: `R2 bucket ${BUCKET_NAME}`, hint: 'Rename or delete it in the Cloudflare dashboard, then run setup again.' })
+    }
+  }
+  if (!bucket) {
+    const created = await cfCall({ action: 'R2 bucket create', domain, run: () => cf.r2.buckets.create({ account_id: accountId, name: BUCKET_NAME }) })
+    if (created instanceof Error) return r2Hint(created)
+  }
+  const marked = await cfCall({
+    action: 'R2 marker upload',
+    domain,
+    run: () => cf.r2.buckets.objects.upload(BUCKET_MARKER_KEY, 'Created by zele. Holds the mail of zele custom domains.', { account_id: accountId, bucket_name: BUCKET_NAME }),
+  })
+  if (marked instanceof Error) return marked
+  return 'created'
+}
+
+/** R2 needs a one-time subscription in the dashboard before the API can create buckets. */
+function r2Hint<E extends Error>(err: E): E | CloudflareApiError {
+  if (!/enable R2|R2 is not enabled/i.test(err.message)) return err
+  return new CloudflareApiError({
+    action: 'R2 bucket create',
+    reason: 'R2 is not enabled on this Cloudflare account. Enable it once at https://dash.cloudflare.com/?to=/:account/r2/overview (free tier, needs a payment method), then run setup again.',
+    cause: err,
+  })
+}
+
+/** Deployed Worker version, null when there is no Worker. A same-named Worker without our binding is a conflict. */
+export async function deployedWorkerVersion({ cf, accountId, domain }: { cf: Cloudflare; accountId: string; domain: string }) {
+  const settings = await cfFind({ action: 'Worker lookup', domain, run: () => cf.workers.scripts.scriptAndVersionSettings.get(WORKER_NAME, { account_id: accountId }) })
+  if (settings instanceof Error) return settings
+  if (settings === null) return null
+  const binding = (settings.bindings ?? []).find((b) => b.name === WORKER_VERSION_BINDING)
+  if (binding?.type !== 'plain_text') {
+    return new CloudflareConflictError({ resource: `Worker ${WORKER_NAME}`, hint: 'Rename or delete it in the Cloudflare dashboard, then run setup again.' })
+  }
+  return Number(binding.text)
+}
+
+/** Uploads WORKER_JS when missing or older. Never downgrades a Worker deployed by a newer zele. */
+export async function ensureWorker({ cf, accountId, domain }: { cf: Cloudflare; accountId: string; domain: string }): Promise<StepResult | WorkerNewerError | CloudflareApiError | CloudflareConflictError | CloudflareAuthError> {
+  const deployed = await deployedWorkerVersion({ cf, accountId, domain })
+  if (deployed instanceof Error) return deployed
+  if (deployed !== null && deployed > WORKER_VERSION) return new WorkerNewerError({ deployed: String(deployed), supported: String(WORKER_VERSION) })
+  if (deployed === WORKER_VERSION) return 'exists'
+
+  // TODO: use cf.workers.scripts.update once its multipart body works under Bun. Bun sent the
+  // raw multipart text as worker.js ("Invalid left-hand side expression" at worker.js:1:4).
+  const form = new FormData()
+  form.append('metadata', new Blob([JSON.stringify({
+    main_module: 'worker.js',
+    compatibility_date: WORKER_COMPATIBILITY_DATE,
+    bindings: [
+      { type: 'r2_bucket', name: 'MAIL', bucket_name: BUCKET_NAME },
+      { type: 'plain_text', name: WORKER_VERSION_BINDING, text: String(WORKER_VERSION) },
+    ],
+  })], { type: 'application/json' }))
+  form.append('worker.js', new Blob([WORKER_JS], { type: 'application/javascript+module' }), 'worker.js')
+  const uploaded = await cfCall({
+    action: 'Worker upload',
+    domain,
+    run: () => cf.put(`/accounts/${accountId}/workers/scripts/${WORKER_NAME}`, { body: form }).then(() => 'uploaded' as const),
+  })
+  if (uploaded instanceof Error) return uploaded
+  return deployed === null ? 'created' : `updated v${deployed} → v${WORKER_VERSION}`
+}
+
+/** Onboards the domain for Email Sending. Cloudflare adds the DKIM, SPF and bounce records itself. */
+export async function ensureSending({ cf, zoneId, domain }: { cf: Cloudflare; zoneId: string; domain: string }): Promise<StepResult | CloudflareApiError | CloudflareAuthError> {
+  const list = await cfCall({ action: 'Email Sending lookup', domain, run: () => cf.emailSending.subdomains.list({ zone_id: zoneId }) })
+  if (list instanceof Error) return list
+  if (list.result.some((s) => s.name === domain)) return 'exists'
+  const created = await cfCall({ action: 'Email Sending onboarding', domain, run: () => cf.emailSending.subdomains.create({ zone_id: zoneId, name: domain }) })
+  if (created instanceof Error) return created
+  return 'created'
+}
+
+type RoutingAction = { type?: string; value?: string[] }
+type RoutingMatcher = { type?: string; value?: string }
+
+function sendsToWorker(actions: RoutingAction[] | undefined): boolean {
+  return (actions ?? []).some((a) => a.type === 'worker' && (a.value ?? []).includes(WORKER_NAME))
+}
+
+function matchesAddress(matchers: RoutingMatcher[] | undefined, address: string): boolean {
+  return (matchers ?? []).some((m) => m.type === 'literal' && m.value?.toLowerCase() === address)
+}
+
+/**
+ * Turns on Email Routing (MX, SPF, DKIM) for the domain, then routes its mail to the Worker.
+ * The catch-all belongs to the zone apex, so callers only pass catchAll for apex domains.
+ * Never takes over a catch-all or address rule that sends mail somewhere else.
+ */
+export async function ensureRouting({ cf, zoneId, zoneName, domain, catchAll, address }: {
+  cf: Cloudflare
+  zoneId: string
+  zoneName: string
+  domain: string
+  catchAll: boolean
+  address: string
+}): Promise<StepResult | CloudflareApiError | CloudflareAuthError | CloudflareConflictError> {
+  const apex = domain === zoneName
+  const settings = await cfCall({ action: 'Email Routing lookup', domain, run: () => cf.emailRouting.get({ zone_id: zoneId }) })
+  if (settings instanceof Error) return settings
+  // The zone flag says nothing about a subdomain's MX records, so subdomains always ask. name is only for subdomains.
+  if (!apex || !settings.enabled) {
+    const dns = await cfCall({
+      action: 'Email Routing DNS setup',
+      domain,
+      run: () => cf.emailRouting.dns.create({ zone_id: zoneId, name: apex ? undefined : domain }),
+    })
+    if (dns instanceof Error) return mxHint({ err: dns, domain })
+  }
+
+  const workerAction = { type: 'worker' as const, value: [WORKER_NAME] }
+  const current = await cfCall({ action: 'Email Routing catch-all lookup', domain, run: () => cf.emailRouting.rules.catchAlls.get({ zone_id: zoneId }) })
+  if (current instanceof Error) return current
+  const catchAllIsOurs = Boolean(current.enabled) && sendsToWorker(current.actions)
+
+  if (catchAll) {
+    if (catchAllIsOurs) return 'exists'
+    const usedElsewhere = Boolean(current.enabled) && (current.actions ?? []).some((a) => a.type !== 'drop')
+    if (usedElsewhere) {
+      return new CloudflareConflictError({
+        resource: `The Email Routing catch-all of ${domain}`,
+        hint: `It already sends mail elsewhere. Run: zele domain setup ${domain} --no-catch-all, or change the catch-all rule in the Cloudflare dashboard.`,
+      })
+    }
+    const updated = await cfCall({
+      action: 'Email Routing catch-all update',
+      domain,
+      run: () => cf.emailRouting.rules.catchAlls.update({ zone_id: zoneId, actions: [workerAction], matchers: [{ type: 'all' }], enabled: true, name: 'zele' }),
+    })
+    if (updated instanceof Error) return updated
+    return 'created'
+  }
+
+  // Address only: route the address first, then turn off our own catch-all. Never someone else's.
+  const rules = await cfCall({ action: 'Email Routing rules lookup', domain, run: () => cf.emailRouting.rules.list({ zone_id: zoneId, per_page: 50 }) })
+  if (rules instanceof Error) return rules
+  const forAddress = rules.result.filter((r) => matchesAddress(r.matchers, address))
+  const foreign = forAddress.find((r) => r.enabled && !sendsToWorker(r.actions))
+  if (foreign) {
+    return new CloudflareConflictError({ resource: `An Email Routing rule for ${address}`, hint: 'It sends mail elsewhere. Pick another --address, or delete that rule in the Cloudflare dashboard.' })
+  }
+  const ours = forAddress.find((r) => sendsToWorker(r.actions))
+  const ruleResult: StepResult | CloudflareApiError | CloudflareAuthError = await (async () => {
+    if (ours?.enabled) return 'exists'
+    const rule = {
+      zone_id: zoneId,
+      actions: [workerAction],
+      matchers: [{ type: 'literal' as const, field: 'to' as const, value: address }],
+      enabled: true,
+      name: `zele ${address}`,
+    }
+    const ruleId = ours?.id
+    const saved = ruleId
+      ? await cfCall({ action: 'Email Routing rule update', domain, run: () => cf.emailRouting.rules.update(ruleId, rule) })
+      : await cfCall({ action: 'Email Routing rule create', domain, run: () => cf.emailRouting.rules.create(rule) })
+    if (saved instanceof Error) return saved
+    return 'created'
+  })()
+  if (ruleResult instanceof Error) return ruleResult
+
+  if (apex && catchAllIsOurs) {
+    const off = await cfCall({
+      action: 'Email Routing catch-all update',
+      domain,
+      run: () => cf.emailRouting.rules.catchAlls.update({ zone_id: zoneId, actions: [{ type: 'drop' }], matchers: [{ type: 'all' }], enabled: false }),
+    })
+    if (off instanceof Error) return off
+  }
+  return ruleResult
+}
+
+export interface DomainStatus {
+  worker: string
+  sending: string
+  receiving: string
+}
+
+/** Read-only health check, used by `zele domain status`. */
+export async function domainStatus({ cf, accountId, zoneId, zoneName, domain, address }: {
+  cf: Cloudflare
+  accountId: string
+  zoneId: string
+  zoneName: string
+  domain: string
+  address: string
+}) {
+  const [version, sending, routing, catchAll, rules] = await Promise.all([
+    deployedWorkerVersion({ cf, accountId, domain }),
+    cfCall({ action: 'Email Sending lookup', domain, run: () => cf.emailSending.subdomains.list({ zone_id: zoneId }) }),
+    cfCall({ action: 'Email Routing lookup', domain, run: () => cf.emailRouting.get({ zone_id: zoneId }) }),
+    cfCall({ action: 'Email Routing catch-all lookup', domain, run: () => cf.emailRouting.rules.catchAlls.get({ zone_id: zoneId }) }),
+    cfCall({ action: 'Email Routing rules lookup', domain, run: () => cf.emailRouting.rules.list({ zone_id: zoneId, per_page: 50 }) }),
+  ])
+  if (version instanceof Error) return version
+  if (sending instanceof Error) return sending
+  if (routing instanceof Error) return routing
+  if (catchAll instanceof Error) return catchAll
+  if (rules instanceof Error) return rules
+
+  const worker = version === null
+    ? 'missing'
+    : version < WORKER_VERSION
+      ? `v${version} (outdated, this zele has v${WORKER_VERSION})`
+      : version > WORKER_VERSION
+        ? `v${version} (newer than this zele, update zele)`
+        : `v${version} (up to date)`
+  const subdomain = sending.result.find((s) => s.name === domain)
+  const routesAll = domain === zoneName && Boolean(catchAll.enabled) && sendsToWorker(catchAll.actions)
+  const routesAddress = rules.result.some((r) => r.enabled && matchesAddress(r.matchers, address) && sendsToWorker(r.actions))
+  const receiving = !routing.enabled
+    ? `off (Email Routing ${routing.status ?? 'disabled'})`
+    : routesAll
+      ? `every address @${domain} (catch-all)`
+      : routesAddress
+        ? `only ${address}`
+        : `off (no routing rule points to the ${WORKER_NAME} Worker)`
+  const status: DomainStatus = {
+    worker,
+    sending: !subdomain ? 'off (domain not onboarded)' : subdomain.enabled ? 'ready' : 'pending DNS',
+    receiving,
+  }
+  return status
+}
+
+/** Stops routing the domain's mail to the Worker. Rules of other domains and services are left alone. */
+export async function removeRouting({ cf, zoneId, zoneName, domain }: { cf: Cloudflare; zoneId: string; zoneName: string; domain: string }): Promise<number | CloudflareApiError | CloudflareAuthError> {
+  let removed = 0
+  if (domain === zoneName) {
+    const catchAll = await cfCall({ action: 'Email Routing catch-all lookup', domain, run: () => cf.emailRouting.rules.catchAlls.get({ zone_id: zoneId }) })
+    if (catchAll instanceof Error) return catchAll
+    if (sendsToWorker(catchAll.actions)) {
+      const off = await cfCall({
+        action: 'Email Routing catch-all update',
+        domain,
+        run: () => cf.emailRouting.rules.catchAlls.update({ zone_id: zoneId, actions: [{ type: 'drop' }], matchers: [{ type: 'all' }], enabled: false }),
+      })
+      if (off instanceof Error) return off
+      removed++
+    }
+  }
+  const rules = await cfCall({ action: 'Email Routing rules lookup', domain, run: () => cf.emailRouting.rules.list({ zone_id: zoneId, per_page: 50 }) })
+  if (rules instanceof Error) return rules
+  for (const rule of rules.result) {
+    const onDomain = (rule.matchers ?? []).some((m) => m.type === 'literal' && m.value?.toLowerCase().endsWith(`@${domain}`))
+    if (!onDomain || !sendsToWorker(rule.actions) || !rule.id) continue
+    const ruleId = rule.id
+    const deleted = await cfCall({ action: 'Email Routing rule delete', domain, run: () => cf.emailRouting.rules.delete(ruleId, { zone_id: zoneId }) })
+    if (deleted instanceof Error) return deleted
+    removed++
+  }
+  return removed
+}
+
+/** Deletes every stored message of the domain (all folders). Returns the count. */
+export async function deleteDomainMail({ cf, accountId, domain }: { cf: Cloudflare; accountId: string; domain: string }): Promise<number | CloudflareApiError | CloudflareAuthError> {
+  let deleted = 0
+  while (true) {
+    const page = await cfCall({ action: 'R2 list', domain, run: () => cf.r2.buckets.objects.list(BUCKET_NAME, { account_id: accountId, prefix: `${domain}/`, per_page: 1000 }) })
+    if (page instanceof Error) return page
+    const keys = page.result.map((o) => o.key).filter((k): k is string => Boolean(k))
+    if (keys.length === 0) return deleted
+    for (const key of keys) {
+      const removed = await cfCall({ action: 'R2 delete', domain, run: () => cf.r2.buckets.objects.delete(key, { account_id: accountId, bucket_name: BUCKET_NAME }) })
+      if (removed instanceof Error) return removed
+      deleted++
+    }
+  }
+}
+
+function mxHint({ err, domain }: { err: CloudflareApiError | CloudflareAuthError; domain: string }): CloudflareApiError | CloudflareAuthError {
+  if (!/\bMX\b/i.test(err.message)) return err
+  return new CloudflareApiError({
+    action: 'Email Routing DNS setup',
+    reason: `${domain} already has MX records for another mail provider, and Email Routing would replace them. Use a subdomain instead (zele domain setup mail.${domain}), or delete the old MX records in the Cloudflare DNS dashboard and run setup again.`,
+    cause: err,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers for R2 keys and metadata
+// ---------------------------------------------------------------------------
+
+export const CLOUDFLARE_FOLDERS = ['inbox', 'sent', 'archive', 'trash'] as const
+export type CloudflareFolder = (typeof CLOUDFLARE_FOLDERS)[number]
+
+/** Newer mail gets a smaller stamp, because R2 lists keys in ascending order. */
+export function newStamp(now = Date.now()): string {
+  return `${String(MAX_STAMP_MS - now).padStart(STAMP_DIGITS, '0')}-${crypto.randomUUID().slice(0, 8)}`
+}
+
+export function stampTime(stamp: string): Date {
+  return new Date(MAX_STAMP_MS - Number(stamp.slice(0, STAMP_DIGITS)))
+}
+
+/** Key prefix of one message. The full key adds ".<index>". */
+export function stampPrefix({ domain, folder, stamp }: { domain: string; folder: CloudflareFolder; stamp: string }): string {
+  return `${domain}/${folder}/${stamp}.`
+}
+
+/** Splits <domain>/<folder>/<stamp>.<index> into its stamp and encoded index. */
+export function parseObjectKey(key: string): { stamp: string; index: string } | null {
+  const name = key.slice(key.lastIndexOf('/') + 1)
+  const dot = name.indexOf('.')
+  if (dot === -1) return null
+  return { stamp: name.slice(0, dot), index: name.slice(dot + 1) }
+}
+
+/** Thread IDs look like IMAP ones, "<folder>:<stamp>". They change when a message moves. */
+export function parseThreadId(id: string): { folder: CloudflareFolder; stamp: string } | null {
+  const parts = id.split(':')
+  if (parts.length !== 2) return null
+  const [folder = '', stamp = ''] = parts
+  if (!isCloudflareFolder(folder) || !/^\d{13}-[0-9a-f]{8}$/.test(stamp)) return null
+  return { folder, stamp }
+}
+
+export function isCloudflareFolder(value: string): value is CloudflareFolder {
+  return CLOUDFLARE_FOLDERS.some((folder) => folder === value)
+}
+
+/** Header lookup over the header section of a raw message, with folded lines joined. */
+export function rawHeaderGetter(raw: string): (name: string) => string | undefined {
+  const end = raw.search(/\r?\n\r?\n/)
+  const head = end === -1 ? raw : raw.slice(0, end)
+  const lines = head.split(/\r?\n/).reduce<string[]>((acc, line) => {
+    if (/^[ \t]/.test(line) && acc.length > 0) acc[acc.length - 1] += ' ' + line.trim()
+    else acc.push(line)
+    return acc
+  }, [])
+  return (name) => {
+    const line = lines.find((l) => l.slice(0, l.indexOf(':')).trim().toLowerCase() === name)
+    return line?.slice(line.indexOf(':') + 1).trim()
+  }
+}

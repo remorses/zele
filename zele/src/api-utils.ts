@@ -205,6 +205,42 @@ export class UnsubscribeFailedError extends errore.createTaggedError({
   message: 'Unsubscribe via $mechanism failed: $reason',
 }) {}
 
+/** A Cloudflare REST API call failed. $reason holds Cloudflare's own error messages. */
+export class CloudflareApiError extends errore.createTaggedError({
+  name: 'CloudflareApiError',
+  message: 'Cloudflare $action failed: $reason',
+}) {}
+
+/** A dead or revoked Cloudflare OAuth grant. The message holds the fix, so it is not an AuthError ("Try: zele login"). */
+export class CloudflareAuthError extends errore.createTaggedError({
+  name: 'CloudflareAuthError',
+  message: 'Cloudflare login for $domain expired or was revoked ($reason). Run: zele domain setup $domain',
+}) {}
+
+/** The domain is not a zone in the Cloudflare accounts the user authorized. */
+export class DomainNotOnCloudflareError extends errore.createTaggedError({
+  name: 'DomainNotOnCloudflareError',
+  message: '$domain is not in the Cloudflare account you authorized. Add it at https://dash.cloudflare.com/?to=/:account/add-site, set its nameservers at your registrar to the ones Cloudflare shows, then run: zele domain setup $domain',
+}) {}
+
+/** The zone exists but Cloudflare does not serve its DNS yet, so mail cannot be routed. */
+export class DomainNotActiveError extends errore.createTaggedError({
+  name: 'DomainNotActiveError',
+  message: '$domain is in Cloudflare but not active yet (status: $status). Set its nameservers at your registrar to $nameServers, wait until Cloudflare shows it as active, then run: zele domain setup $domain',
+}) {}
+
+/** A Cloudflare resource with zele's name exists but zele did not create it. Never overwritten. */
+export class CloudflareConflictError extends errore.createTaggedError({
+  name: 'CloudflareConflictError',
+  message: '$resource already exists in your Cloudflare account and was not created by zele. $hint',
+}) {}
+
+/** The deployed zele-domain-mail Worker is newer than this zele, so setup must not downgrade it. */
+export class WorkerNewerError extends errore.createTaggedError({
+  name: 'WorkerNewerError',
+  message: 'The zele-domain-mail Worker in your Cloudflare account is v$deployed, but this zele only has v$supported. Update zele first: npm i -g zele',
+}) {}
+
 /** Detect auth-like errors from underlying libraries (tsdav string errors, googleapis structured errors).
  *  Used inside clients to decide whether to return an AuthError.
  *  NOTE: String matching here is intentional — this is the boundary layer that converts

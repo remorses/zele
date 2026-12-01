@@ -53,6 +53,7 @@
     "@opentui/react": "^0.2.12",
     "@termcast/utils": "^2.2.8",
     "better-auth": "1.7.7",
+    "cloudflare": "^7.3.0",
     "drizzle-orm": "^1.0.0-beta.22",
     "email-addresses": "^5.0.0",
     "email-reply-parser": "^2.3.5",
