@@ -556,18 +556,20 @@ describe('threadMatchesListQuery', () => {
   })
 })
 
-test('send is not retried on a backend error, since the mail may already be sent', async () => {
-  const c = new GmailClient({ auth: new OAuth2Client() })
-  const backendError = Object.assign(new Error('Backend Error'), {
-    code: 403,
-    errors: [{ reason: 'backendError' }],
+test.each(['bun', 'node'])('send outcomes survive lost acknowledgements and post-send failures in %s', async (runtime) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zele-send-test-'))
+  await using cleanup = new AsyncDisposableStack()
+  cleanup.defer(() => fs.rmSync(home, { recursive: true, force: true }))
+  const args = runtime === 'node'
+    ? ['--import', 'tsx', 'src/test-fixtures/send-safety.ts']
+    : ['src/test-fixtures/send-safety.ts']
+  const result = await promisify(execFile)(runtime, args, {
+    cwd: path.resolve(import.meta.dirname, '..'),
+    env: { ...process.env, HOME: home },
+    signal: AbortSignal.timeout(10_000),
   })
-  const send = vi.fn(async () => {
-    throw backendError
-  })
-  ;(c as any).gmail = { users: { messages: { send } } }
-  const res = await c.sendMessage({ to: [{ email: 'a@example.test' }], subject: 's', body: 'b' })
-  expect(send).toHaveBeenCalledTimes(1)
-  expect(res).toBeInstanceOf(Error)
-  expect((res as Error).name).toBe('ApiError')
+  expect(result.stdout).toContain('Send safety verified with local Gmail, SMTP, IMAP, and SQLite')
+  expect(result.stderr).toContain('cache unavailable')
+  expect(result.stderr).toContain('rejected@example.test. Do not resend to accepted recipients')
+  expect(result.stderr).toContain('Draft Drafts:1 was sent, but could not be deleted')
 })

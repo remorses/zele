@@ -9,11 +9,11 @@
 // When account is not provided (bootstrap/login flow), cache is skipped entirely.
 
 import { gmail as gmailApi, type gmail_v1 } from '@googleapis/gmail'
-import type { OAuth2Client } from 'googleapis-common'
+import { GaxiosError, type OAuth2Client } from 'googleapis-common'
 import { createMimeMessage } from 'mimetext'
 import { parseFrom, parseAddressList, resolveReplyRecipients, replySubject, threadAnchor, checkThreadLatestSeen, type SentInThread, type ThreadReplyEnvelope } from './email-utils.js'
 import * as errore from 'errore'
-import { withRetry, mapConcurrent, isTruthy, AuthError, MissingScopeError, isAuthLikeError, ApiError, NotFoundError, EmptyThreadError, MissingDataError, ValidationError, abortableSleep, SelfRecipientError, AmbiguousRecipientError, UnseenLatestError } from './api-utils.js'
+import { withRetry, mapConcurrent, isTruthy, AuthError, MissingScopeError, isAuthLikeError, isBackendError, ApiError, SendUncertainError, NotFoundError, EmptyThreadError, MissingDataError, ValidationError, abortableSleep, SelfRecipientError, AmbiguousRecipientError, UnseenLatestError } from './api-utils.js'
 import { renderEmailBody } from './output.js'
 import * as orm from 'drizzle-orm'
 import { getDb, schema } from './db.js'
@@ -568,17 +568,22 @@ export class GmailClient {
   async invalidateThreads(threadIds: string[]): Promise<void> {
     if (!this.cacheEnabled) return
     if (threadIds.length === 0) return
-    getDb()
-      .update(schema.thread)
-      .set({ historyId: null, ttlMs: 0 })
-      .where(
-        orm.and(
-          orm.eq(schema.thread.email, this.account!.email),
-          orm.eq(schema.thread.appId, this.account!.appId),
-          orm.inArray(schema.thread.threadId, threadIds),
-        ),
-      )
-      .run()
+    const result = errore.tryFn({
+      try: () => getDb()
+        .update(schema.thread)
+        .set({ historyId: null, ttlMs: 0 })
+        .where(
+          orm.and(
+            orm.eq(schema.thread.email, this.account!.email),
+            orm.eq(schema.thread.appId, this.account!.appId),
+            orm.inArray(schema.thread.threadId, threadIds),
+          ),
+        )
+        .run(),
+      catch: (cause) => new ApiError({ reason: 'Could not invalidate the local thread cache', cause }),
+    })
+    // Cache maintenance must not turn an acknowledged send into a retryable failure.
+    if (result instanceof Error) console.warn(result.message, result.cause)
   }
 
   async invalidateThread(threadId: string): Promise<void> {
@@ -880,6 +885,41 @@ export class GmailClient {
   // Send / compose
   // =========================================================================
 
+  private async submitMessage({
+    resource,
+    requestBody,
+    reference,
+  }: {
+    resource: 'messages' | 'drafts'
+    requestBody: gmail_v1.Schema$Message | gmail_v1.Schema$Draft
+    reference: string
+  }) {
+    const email = this.account?.email ?? 'unknown'
+    const headers = await gmailBoundary(email, () => this.auth.getRequestHeaders())
+    if (headers instanceof Error) return headers
+    // OAuth2Client.request can replay 403 backendError even with retry:false. Refresh only before submission.
+    // TODO: use SDK sends when OAuth replay can be disabled. https://github.com/googleapis/google-auth-library-nodejs/blob/a95b8272197f35453d1647eed85be475d51474c9/src/auth/oauth2client.ts
+    const result = await errore.tryAsync({
+      try: () => this.auth.transporter.request<gmail_v1.Schema$Message>({
+        url: `https://gmail.googleapis.com/gmail/v1/users/me/${resource}/send`,
+        method: 'POST',
+        headers,
+        data: requestBody,
+        retry: false,
+      }),
+      catch: (cause) => {
+        const status = cause instanceof GaxiosError ? cause.response?.status : undefined
+        if (typeof status !== 'number' || status < 400 || status >= 500 || status === 408 || isBackendError(cause)) {
+          return new SendUncertainError({ reference, cause })
+        }
+        if (isAuthLikeError(cause)) return new AuthError({ email, reason: String(cause), cause })
+        return new ApiError({ reason: `Send rejected: ${String(cause)}`, cause })
+      },
+    })
+    if (result instanceof Error) return result
+    return result.data
+  }
+
   async sendMessage({
     to,
     subject,
@@ -915,21 +955,11 @@ export class GmailClient {
       fromEmail,
     })
 
-    const res = await gmailBoundary(this.account?.email ?? 'unknown', () =>
-      withRetry(() =>
-        this.gmail.users.messages.send({
-          userId: 'me',
-          requestBody: {
-            raw,
-            threadId,
-          },
-        }),
-        { idempotent: false },
-      ),
-    )
-    if (res instanceof Error) return res
-
-    return res.data
+    return this.submitMessage({
+      resource: 'messages',
+      requestBody: { raw, threadId },
+      reference: `Gmail message from ${this.account?.email ?? 'unknown'}`,
+    })
   }
 
   // =========================================================================
@@ -1049,7 +1079,7 @@ export class GmailClient {
     fromEmail?: string
     attachments?: Array<{ filename: string; mimeType: string; content: Buffer }>
     seenMessageId?: string | null
-  }): Promise<EmptyThreadError | SelfRecipientError | AmbiguousRecipientError | UnseenLatestError | AuthError | ApiError | SentInThread<gmail_v1.Schema$Message>> {
+  }): Promise<EmptyThreadError | SelfRecipientError | AmbiguousRecipientError | UnseenLatestError | AuthError | ApiError | SendUncertainError | SentInThread<gmail_v1.Schema$Message>> {
     const envelope = await this.resolveThreadReply({ threadId, to, cc, replyAll, allowSelf, seenMessageId })
     if (envelope instanceof Error) return envelope
 
@@ -1096,7 +1126,7 @@ export class GmailClient {
     to: Array<{ email: string }>
     body?: string
     fromEmail?: string
-  }): Promise<EmptyThreadError | AuthError | ApiError | gmail_v1.Schema$Message> {
+  }): Promise<EmptyThreadError | AuthError | ApiError | SendUncertainError | gmail_v1.Schema$Message> {
     const thread = await this.getThread({ threadId })
     if (thread instanceof Error) return thread
 
@@ -1254,15 +1284,11 @@ export class GmailClient {
   }
 
   async sendDraft({ draftId }: { draftId: string }) {
-    const res = await withRetry(() =>
-      this.gmail.users.drafts.send({
-        userId: 'me',
-        requestBody: { id: draftId },
-      }),
-      { idempotent: false },
-    )
-
-    return res.data
+    return this.submitMessage({
+      resource: 'drafts',
+      requestBody: { id: draftId },
+      reference: `Gmail draft ${draftId}`,
+    })
   }
 
   async deleteDraft({ draftId }: { draftId: string }) {

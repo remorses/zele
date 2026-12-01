@@ -61,10 +61,9 @@ export async function mapConcurrent<T, R>(
 const RETRY_MAX_ATTEMPTS = 5
 const RETRY_BASE_DELAY_MS = 2000
 
-/** Retry rate limit errors with exponential backoff (2s, 4s, 8s, 16s; 30s worst case).
- *  Idempotent calls also retry Gmail `backendError`. Non-idempotent calls (sends)
- *  must pass `idempotent: false`: a backend error may come after the mail was
- *  already sent, so only rate limits, which reject the request up front, are retried. */
+/** Retry rate limits with exponential backoff (2s, 4s, 8s, 16s; 30s worst case).
+ *  Non-idempotent writes must pass `idempotent: false` to exclude backend errors.
+ *  Mail sends do not use this helper: an uncertain outcome must never trigger a resend. */
 export async function withRetry<T>(fn: () => Promise<T>, { idempotent = true }: { idempotent?: boolean } = {}): Promise<T> {
   for (let attempt = 1; attempt <= RETRY_MAX_ATTEMPTS; attempt++) {
     try {

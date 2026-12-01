@@ -11,9 +11,10 @@ import { isIP } from 'node:net'
 import { ImapFlow, type FetchMessageObject, type MessageEnvelopeObject, type MailboxObject } from 'imapflow'
 import type { Transporter } from 'nodemailer'
 import type SMTPTransport from 'nodemailer/lib/smtp-transport/index.js'
+import type SMTPConnection from 'nodemailer/lib/smtp-connection/index.js'
 import { createMimeMessage } from 'mimetext'
 import * as errore from 'errore'
-import { AuthError, ApiError, UnsupportedError, EmptyThreadError, NotFoundError, SelfRecipientError, AmbiguousRecipientError, UnseenLatestError, mapConcurrent, withRetry, abortableSleep } from './api-utils.js'
+import { AuthError, ApiError, SendUncertainError, UnsupportedError, EmptyThreadError, NotFoundError, SelfRecipientError, AmbiguousRecipientError, UnseenLatestError, mapConcurrent, withRetry, abortableSleep } from './api-utils.js'
 import { buildOutgoingMime, downloadAttachments, resolveReplyRecipients, replySubject, threadAnchor, checkThreadLatestSeen, type SentInThread, type ThreadReplyEnvelope } from './email-utils.js'
 import { renderEmailBody } from './output.js'
 import type { AccountId, ImapSmtpCredentials } from './auth.js'
@@ -394,6 +395,15 @@ function imapBoundary<T>(email: string, fn: () => Promise<T>) {
 // ImapSmtpClient
 // ---------------------------------------------------------------------------
 
+export interface SmtpSentMessage {
+  id: string
+  threadId: string
+  labelIds: string[]
+  accepted: string[]
+  rejected: string[]
+  warnings: string[]
+}
+
 export class ImapSmtpClient {
   private account: AccountId
   private loadCredentials: () => Promise<ImapSmtpCredentials | AuthError>
@@ -718,7 +728,7 @@ export class ImapSmtpClient {
     references?: string
     attachments?: Array<{ filename: string; mimeType: string; content: Buffer }>
     fromEmail?: string
-  }): Promise<{ id: string; threadId: string; labelIds: string[] } | UnsupportedError | AuthError | ApiError> {
+  }): Promise<SmtpSentMessage | UnsupportedError | AuthError | ApiError | SendUncertainError> {
     const transporter = await this.getSmtpTransporter()
     if (transporter instanceof Error) return transporter
     const fromEmail = this.account.email
@@ -762,25 +772,43 @@ export class ImapSmtpClient {
         },
         raw: rawMime,
       }),
-      catch: (err) => new ApiError({ reason: `SMTP send failed: ${String(err)}`, cause: err }),
+      catch: (cause) => {
+        const error: SMTPConnection.SMTPError = cause
+        const rejected = typeof error?.responseCode === 'number' && error.responseCode >= 400 && error.responseCode < 600
+        // Nodemailer also labels disconnects after DATA as CONN, so command is not a phase marker.
+        const beforeData = ['EAUTH', 'EENVELOPE', 'EDNS'].includes(error?.code ?? '')
+        if (rejected || beforeData) return new ApiError({ reason: `SMTP send failed before acceptance: ${String(cause)}`, cause })
+        return new SendUncertainError({ reference: messageId, cause })
+      },
     })
     if (sendResult instanceof Error) return sendResult
 
-    const imapCreds = await this.loadCredentials()
-    if (!(imapCreds instanceof Error) && imapCreds.imap) {
-      const appendResult = await this.withImap(async (client) => {
-        const sentPath = await this.resolveMailboxPath(client, 'sent')
-        await client.append(sentPath, rawMime, ['\\Seen'])
-      })
-      if (appendResult instanceof Error) {
-        console.warn('Sent message but failed to save to Sent folder:', appendResult.message)
-      }
+    const accepted = sendResult.accepted.map((address) => typeof address === 'string' ? address : address.address)
+    const rejected = sendResult.rejected.map((address) => typeof address === 'string' ? address : address.address)
+    const warnings: string[] = []
+    if (rejected.length > 0) {
+      const warning = `Message ${messageId} was accepted for some recipients but rejected for: ${rejected.join(', ')}. Do not resend to accepted recipients.`
+      warnings.push(warning)
+      console.warn(warning)
+    }
+    const appendResult = await this.withImap(async (client) => {
+      const sentPath = await this.resolveMailboxPath(client, 'sent')
+      const appended = await client.append(sentPath, rawMime, ['\\Seen'])
+      if (!appended) return new ApiError({ reason: 'IMAP did not confirm the Sent copy' })
+    })
+    if (appendResult instanceof Error) {
+      const warning = `Message ${messageId} was accepted by SMTP, but saving its Sent copy failed. Do not resend: ${appendResult.message}`
+      warnings.push(warning)
+      console.warn(warning)
     }
 
     return {
       id: messageId,
       threadId: 'unknown',
       labelIds: ['SENT'],
+      accepted,
+      rejected,
+      warnings,
     }
   }
 
@@ -880,7 +908,7 @@ export class ImapSmtpClient {
     fromEmail?: string
     attachments?: Array<{ filename: string; mimeType: string; content: Buffer }>
     seenMessageId?: string | null
-  }): Promise<EmptyThreadError | SelfRecipientError | AmbiguousRecipientError | UnseenLatestError | NotFoundError | UnsupportedError | AuthError | ApiError | SentInThread<{ id: string; threadId: string; labelIds: string[] }>> {
+  }): Promise<EmptyThreadError | SelfRecipientError | AmbiguousRecipientError | UnseenLatestError | NotFoundError | UnsupportedError | AuthError | ApiError | SendUncertainError | SentInThread<SmtpSentMessage>> {
     const envelope = await this.resolveThreadReply({ threadId, to, cc, replyAll, allowSelf, seenMessageId })
     if (envelope instanceof Error) return envelope
 
@@ -920,7 +948,7 @@ export class ImapSmtpClient {
     to: Array<{ email: string }>
     body?: string
     fromEmail?: string
-  }): Promise<EmptyThreadError | NotFoundError | UnsupportedError | AuthError | ApiError | { id: string; threadId: string; labelIds: string[] }> {
+  }): Promise<EmptyThreadError | NotFoundError | UnsupportedError | AuthError | ApiError | SendUncertainError | SmtpSentMessage> {
     const thread = await this.getThread({ threadId })
     if (thread instanceof Error) return thread
 
@@ -1379,7 +1407,12 @@ export class ImapSmtpClient {
     if (result instanceof Error) return result
 
     // Delete the draft after sending
-    await this.deleteDraft({ draftId })
+    const deleted = await this.deleteDraft({ draftId })
+    if (deleted instanceof Error) {
+      const warning = `Draft ${draftId} was sent, but could not be deleted. Do not send it again: ${deleted.message}`
+      console.warn(warning)
+      return { ...result, warnings: [...result.warnings, warning] }
+    }
 
     return result
   }
@@ -1389,8 +1422,10 @@ export class ImapSmtpClient {
     return this.withImap(async (client) => {
       const lock = await client.getMailboxLock(folder)
       try {
-        await client.messageFlagsAdd(String(uid), ['\\Deleted'], { uid: true })
-        await client.messageDelete(String(uid), { uid: true })
+        const marked = await client.messageFlagsAdd(String(uid), ['\\Deleted'], { uid: true })
+        if (!marked) return new ApiError({ reason: `IMAP did not confirm deleting draft ${draftId}` })
+        const deleted = await client.messageDelete(String(uid), { uid: true })
+        if (!deleted) return new ApiError({ reason: `IMAP did not confirm deleting draft ${draftId}` })
       } finally {
         lock.release()
       }
@@ -1645,10 +1680,12 @@ export class ImapSmtpClient {
         try {
           const uidRange = uids.join(',')
           if (opts.add && opts.add.length > 0) {
-            await client.messageFlagsAdd(uidRange, opts.add, { uid: true })
+            const added = await client.messageFlagsAdd(uidRange, opts.add, { uid: true })
+            if (!added) return new ApiError({ reason: `IMAP did not confirm adding flags in ${folder}` })
           }
           if (opts.remove && opts.remove.length > 0) {
-            await client.messageFlagsRemove(uidRange, opts.remove, { uid: true })
+            const removed = await client.messageFlagsRemove(uidRange, opts.remove, { uid: true })
+            if (!removed) return new ApiError({ reason: `IMAP did not confirm removing flags in ${folder}` })
           }
         } finally {
           lock.release()

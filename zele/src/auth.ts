@@ -691,14 +691,24 @@ export async function loginMicrosoft(
 }
 
 export async function loadImapCredentials(account: AccountId): Promise<ImapSmtpCredentials | AuthError> {
-  const db = getDb()
-  const row = db.query.account.findFirst({
-    where: { email: account.email, appId: account.appId },
-  }).sync()
+  const row = errore.tryFn({
+    try: () => getDb().query.account.findFirst({
+      where: { email: account.email, appId: account.appId },
+    }).sync(),
+    catch: (cause) => new AuthError({ email: account.email, reason: 'Could not load credentials. Check the local database before retrying.', cause }),
+  })
+  if (row instanceof Error) return row
   if (!row) {
     return new AuthError({ email: account.email, reason: 'No account found. Run: zele login' })
   }
-  const stored: ImapSmtpCredentials = JSON.parse(row.tokens)
+  const stored = errore.tryFn({
+    try: () => JSON.parse(row.tokens) as ImapSmtpCredentials,
+    catch: (cause) => new AuthError({ email: account.email, reason: 'Could not parse credentials. Run: zele login', cause }),
+  })
+  if (stored instanceof Error) return stored
+  if (!stored || typeof stored !== 'object') {
+    return new AuthError({ email: account.email, reason: 'Invalid stored credentials. Run: zele login' })
+  }
   if (!stored.oauth || stored.oauth.expiry > Date.now() + 60_000) return stored
   const refreshed = await refreshMicrosoftToken(stored.oauth.refreshToken)
   if (refreshed instanceof Error) {
@@ -707,7 +717,7 @@ export async function loadImapCredentials(account: AccountId): Promise<ImapSmtpC
   const next = { ...stored, oauth: refreshed }
   const save = await errore.tryAsync({
     try: async () => {
-      db.update(schema.account)
+      getDb().update(schema.account)
         .set({ tokens: JSON.stringify(next), updatedAt: new Date() })
         .where(orm.and(orm.eq(schema.account.email, account.email), orm.eq(schema.account.appId, account.appId)))
         .run()
