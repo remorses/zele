@@ -8,7 +8,7 @@ import { env } from 'cloudflare:workers'
 import { Spiceflow, json } from 'spiceflow'
 import { z } from 'zod'
 import { getDb, getSession, type AuthSession } from './db.ts'
-import { MAX_INBOXES_PER_OWNER, ZELE_DOMAIN, parseInboxName } from './email-rules.ts'
+import { MAX_INBOXES_PER_OWNER, ZELE_DOMAIN, checkNewInboxName, parseInboxName } from './email-rules.ts'
 import { MAIL_FOLDERS, getInboxStore, type MessageRow } from './inbox-store.ts'
 
 const LOGIN_HINT = 'Not signed in to zele.sh. Run: zele login zele'
@@ -64,6 +64,8 @@ export const apiApp = new Spiceflow()
       const session = await requireSession(request)
       const name = parseInboxName((await request.json()).name)
       if (name instanceof Error) throw json({ message: name.message }, { status: 400 })
+      const blocked = checkNewInboxName({ name, owner: session.user.email })
+      if (blocked) throw json({ message: blocked.message }, { status: 400 })
 
       const now = Date.now()
       // One statement: the limit check and the insert are atomic. ON CONFLICT keeps
