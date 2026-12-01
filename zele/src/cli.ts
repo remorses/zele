@@ -26,6 +26,7 @@ import { registerCalendarCommands } from './commands/calendar.js'
 import { registerWatchCommands } from './commands/watch.js'
 import { registerFilterCommands } from './commands/filter.js'
 import { registerInboxCommands } from './commands/inbox.js'
+import { registerDomainCommands } from './commands/domain.js'
 import { createMcpAction } from '@goke/mcp'
 import { createOutput } from './output.js'
 import { closeDb } from './db.js'
@@ -35,7 +36,7 @@ const { version } = require('../package.json')
 
 // Not exposed as MCP tools: interactive auth flows, shell setup, and the
 // long-running `mail watch` (agents run it in a background shell instead).
-const MCP_EXCLUDED_COMMANDS = /^(login|logout|completions|mail watch)\b/
+const MCP_EXCLUDED_COMMANDS = /^(login|logout|completions|mail watch|domain setup)\b/
 
 const cli: ZeleCli = goke('zele').option(
   '--account [account]',
@@ -105,6 +106,7 @@ cli.command('', 'Browse emails in TUI').action(async (_options, ctx) => {
 
 registerAuthCommands(cli)
 registerInboxCommands(cli)
+registerDomainCommands(cli)
 registerProfileCommands(cli)
 registerMailCommands(cli)
 registerMailActionCommands(cli)
@@ -118,7 +120,7 @@ registerFilterCommands(cli)
 cli
   .command(
     'mcp',
-    'Start an MCP server over stdio. Every zele command becomes a tool, except login, logout, completions and mail watch',
+    'Start an MCP server over stdio. Every zele command becomes a tool, except login, logout, completions, mail watch and domain setup',
   )
   .example('claude mcp add zele -- zele mcp')
   .action(

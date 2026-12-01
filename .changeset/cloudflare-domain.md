@@ -1,0 +1,25 @@
+---
+'zele': minor
+---
+
+Add `zele domain setup <domain>` to send and receive mail on your own domain with your own Cloudflare account. It signs in with Cloudflare OAuth in the browser, then sets up Email Sending, Email Routing, an R2 bucket and a small Worker in your account. zele.sh is never in the mail path.
+
+```sh
+zele domain setup example.com
+zele mail list --account hello@example.com
+zele mail send --account hello@example.com --to bob@example.org --subject Hi --body Hello
+```
+
+- Catch-all is the default at the zone apex. Subdomains use an address rule. Use `--no-catch-all` for address-only routing at the apex; other literal rules stay unchanged.
+- Send from any address on the domain with `--from`. Replies go out from the address the mail was sent to.
+- Run setup again to update the Worker after a zele upgrade, or to add the same domain on another machine with a separate OAuth grant. Keep your intended `--no-catch-all` and `--receive-only` flags on reruns. Setup refuses a foreign Worker or nonempty unmarked bucket and never downgrades a newer Worker.
+- `zele domain status` shows the Worker version, sending and receiving. `zele domain list` and `zele domain remove` manage domains.
+- Errors explain the fix, for example a domain that is not in Cloudflare, R2 that is not enabled, or a plan that only sends to verified addresses.
+
+Custom-domain accounts support list, read, search, send, reply, forward, archive, trash, attachments and watch. Unread, stars, spam, drafts and labels are not available.
+
+Document one-command self-hosting, the direct CLI-to-Cloudflare mail path, OAuth permissions, and storage and search limits. No zele-operated mail proxy or storage receives custom-domain mailbox contents. Messages still travel to external senders and recipients and to the user's computer for reading.
+
+Explain privacy, resource ownership, portable raw MIME mail, and OAuth permissions before showing the authorization link. Link to the open-source repository so users can inspect what they authorize.
+
+Group domain commands in help. OAuth setup uses goke's background daemon in agent and non-interactive shells. It returns the browser link without blocking and directs users to `domain status` for completion. Interactive terminals stay attached. Reject a bare or invalid `--address` before starting login, and keep interactive domain setup out of MCP tools.
