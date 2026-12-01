@@ -4,7 +4,7 @@ repo: remorses/zele
 description: >
   zele is a multi-account email and calendar CLI for Gmail, IMAP/SMTP
   (Fastmail, Outlook, any provider), custom-domain mail in your own Cloudflare account,
-  and Google Calendar. It reads,
+  Google Calendar, and iCloud Mail and Calendar. It reads,
   searches, sends, replies, forwards, archives, stars, and trashes emails,
   waits for replies with `zele mail watch` (run it in a background shell
   after sending), manages drafts, labels, attachments, and Gmail filters,
@@ -60,7 +60,7 @@ zele mail read <thread_id> --account me@example.com
 ## Rules
 
 1. **Never use the TUI.** Running `zele` with no subcommand launches a human-facing TUI. Agents must use the CLI subcommands (`zele mail list`, `zele cal events`, etc.) which output structured YAML.
-2. **Always run `zele whoami` first** when the user asks to operate on a specific account. Pick the exact email from the output and pass it with `--account`. Never guess account emails.
+2. **Always run `zele whoami` first** when the user asks to operate on a specific account. Pass the exact email with `--account`, or use the printed `id` when multiple providers share an email. Never guess account emails or IDs.
 3. **Never truncate `--help` or README output** with `head`, `tail`, `sed`, `awk`, or `less`. Critical rules are spread throughout. Read them in full.
 4. **Parse YAML output with `yq`**, not regex. Pipe IDs through `xargs` for bulk actions. Always use `--limit 100` (or higher) so you don't miss threads:
    ```bash
@@ -70,7 +70,7 @@ zele mail read <thread_id> --account me@example.com
    # bulk archive
    zele mail list --filter "is:unread" --limit 100 | yq '.[].id' | xargs zele mail archive
    ```
-5. **Google-only features** (labels, Gmail filters, `zele cal *`, full profile) fail on IMAP accounts with a clear error. Check `zele whoami` output for account type before using them.
+5. **Google-only features** (labels, Gmail filters, full profile) fail on IMAP accounts with a clear error. Calendar commands also work for iCloud accounts connected with `zele login icloud`. Check the `calendar` capability in `zele whoami`, not just the account type. With several iCloud calendars, pass an ID from `cal list` with `--calendar`, or use `cal events --all`.
 6. **Headless Google login** requires a tmux wrapper because `zele login` is interactive. See the README "Remote / headless login" section for the exact pattern.
     - To log in with the user's own Google OAuth client, set `ZELE_CLIENT_ID` and `ZELE_CLIENT_SECRET` before `zele login`, and keep them set for every later zele command. Web application clients need `http://localhost:8089` as a redirect URI. Never print the secret.
 7. **Wait for expected emails with `zele mail watch`**, not `sleep`. For replies, follow the reply follow-up section above. For verification codes, check they did not already arrive, then: `zele mail watch --filter 'subject:verification' --timeout 300`.

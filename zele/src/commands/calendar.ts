@@ -1,5 +1,5 @@
 // Calendar commands: list, events, get, create, update, delete, respond, freebusy.
-// Manages Google Calendar with YAML output.
+// Manages Google and CalDAV calendars with YAML output.
 // Cache is handled by the client — commands just call methods and use data.
 // Multi-account: list/events fetch all accounts concurrently and merge by start time.
 
@@ -27,6 +27,7 @@ export function registerCalendarCommands(cli: ZeleCli) {
     .action(async (options, ctx) => {
       const out: Output = createOutput(ctx)
       const clients = await getCalendarClients(options.account)
+      if (clients instanceof Error) out.fail(clients)
 
       const results = await Promise.all(
         clients.map(async ({ email, client }) => {
@@ -36,6 +37,8 @@ export function registerCalendarCommands(cli: ZeleCli) {
         }),
       )
 
+      const failure = results.find((result) => result instanceof Error)
+      if (failure && results.every((result) => result instanceof Error)) out.fail(failure)
       const allResults = results.filter((r): r is Exclude<typeof r, Error> => {
           if (r instanceof AuthError) { out.error(`${r.message}. Try: zele login`); return false }
           if (r instanceof Error) { out.error(`Failed to fetch calendars: ${r.message}`); return false }
@@ -91,6 +94,7 @@ export function registerCalendarCommands(cli: ZeleCli) {
       }
 
       const clients = await getCalendarClients(options.account)
+      if (clients instanceof Error) out.fail(clients)
 
       if (options.page && clients.length > 1) {
         out.error('--page cannot be used with multiple accounts (page tokens are per-account)')
@@ -99,27 +103,33 @@ export function registerCalendarCommands(cli: ZeleCli) {
 
       const results = await Promise.all(
         clients.map(async ({ email, client }) => {
-          const tz = await client.getTimezone(calendarId)
+          const calendars = options.all ? await client.listCalendars() : null
+          if (calendars instanceof Error) return calendars
+          if (calendars?.length === 0) {
+            return { email, result: { events: [], nextPageToken: null, timezone: 'UTC' }, tz: 'UTC' }
+          }
+          const tz = await client.getTimezone(calendars?.[0]?.id ?? calendarId)
           if (tz instanceof Error) return tz
-          const { timeMin, timeMax } = resolveTimeRange({
+          const rangeOptions = {
             from: options.from,
             to: options.to,
             today: options.today,
             tomorrow: options.tomorrow,
             week: options.week,
             days: options.days,
-          }, tz)
+          }
 
           let result: EventListResult
 
-          if (options.all) {
+          if (calendars) {
             // Fetch from all calendars
-            const calendars = await client.listCalendars()
-            if (calendars instanceof Error) return calendars
             const allEvents: CalendarEvent[] = []
 
             const perCalResults = await Promise.all(
               calendars.map(async (cal) => {
+                const calendarTimezone = await client.getTimezone(cal.id)
+                if (calendarTimezone instanceof Error) return calendarTimezone
+                const { timeMin, timeMax } = resolveTimeRange(rangeOptions, calendarTimezone)
                 const r = await client.listEvents({
                   calendarId: cal.id,
                   timeMin,
@@ -133,7 +143,7 @@ export function registerCalendarCommands(cli: ZeleCli) {
             )
 
             for (const r of perCalResults) {
-              if (r instanceof Error) { out.error(r instanceof AuthError ? `${r.message}. Try: zele login` : r.message); continue }
+              if (r instanceof Error) return r
               allEvents.push(...r)
             }
 
@@ -143,6 +153,7 @@ export function registerCalendarCommands(cli: ZeleCli) {
               timezone: tz,
             }
           } else {
+            const { timeMin, timeMax } = resolveTimeRange(rangeOptions, tz)
             const r = await client.listEvents({
               calendarId,
               timeMin,
@@ -159,6 +170,8 @@ export function registerCalendarCommands(cli: ZeleCli) {
         }),
       )
 
+      const failure = results.find((result) => result instanceof Error)
+      if (failure && results.every((result) => result instanceof Error)) out.fail(failure)
       const allResults = results.filter((r): r is Exclude<typeof r, Error> => {
           if (r instanceof AuthError) { out.error(`${r.message}. Try: zele login`); return false }
           if (r instanceof Error) { out.error(`Failed to fetch events: ${r.message}`); return false }
@@ -186,6 +199,7 @@ export function registerCalendarCommands(cli: ZeleCli) {
           return {
             ...(showAccount ? { account: e.account } : {}),
             id: e.id,
+            ...(e.recurrenceId ? { series_id: e.uid, recurrence_id: e.recurrenceId } : {}),
             summary: e.summary,
             start: time.start,
             end: time.end,
@@ -207,7 +221,9 @@ export function registerCalendarCommands(cli: ZeleCli) {
     .action(async (eventId, options, ctx) => {
       const out: Output = createOutput(ctx)
       const calendarId = options.calendar ?? 'primary'
-      const { client } = await getCalendarClient(options.account)
+      const account = await getCalendarClient(options.account)
+      if (account instanceof Error) out.fail(account)
+      const { client } = account
 
       const event = await client.getEvent({ calendarId, eventId })
       if (event instanceof Error) out.fail(event)
@@ -221,6 +237,10 @@ export function registerCalendarCommands(cli: ZeleCli) {
       }
 
       if (event.allDay) doc.all_day = true
+      if (event.recurrenceId) {
+        doc.series_id = event.uid
+        doc.recurrence_id = event.recurrenceId
+      }
       if (event.location) doc.location = event.location
       if (event.description) doc.description = event.description
       if (event.meetLink) doc.meet = event.meetLink
@@ -276,7 +296,9 @@ export function registerCalendarCommands(cli: ZeleCli) {
       }
 
       const calendarId = options.calendar ?? 'primary'
-      const { client } = await getCalendarClient(options.account)
+      const account = await getCalendarClient(options.account)
+      if (account instanceof Error) out.fail(account)
+      const { client } = account
       const tz = await client.getTimezone(calendarId)
       if (tz instanceof Error) out.fail(tz)
 
@@ -346,7 +368,9 @@ export function registerCalendarCommands(cli: ZeleCli) {
     .action(async (eventId, options, ctx) => {
       const out: Output = createOutput(ctx)
       const calendarId = options.calendar ?? 'primary'
-      const { client } = await getCalendarClient(options.account)
+      const account = await getCalendarClient(options.account)
+      if (account instanceof Error) out.fail(account)
+      const { client } = account
 
       const addAttendees = options.addAttendees
         ? options.addAttendees.split(',').map((e: string) => e.trim()).filter(Boolean)
@@ -421,7 +445,9 @@ export function registerCalendarCommands(cli: ZeleCli) {
     .action(async (eventId, options, ctx) => {
       const out: Output = createOutput(ctx)
       const calendarId = options.calendar ?? 'primary'
-      const { client } = await getCalendarClient(options.account)
+      const account = await getCalendarClient(options.account)
+      if (account instanceof Error) out.fail(account)
+      const { client } = account
 
       if (!options.force) {
         if (isAgent || !process.stdin.isTTY) {
@@ -482,7 +508,9 @@ export function registerCalendarCommands(cli: ZeleCli) {
       }
 
       const calendarId = options.calendar ?? 'primary'
-      const { client } = await getCalendarClient(options.account)
+      const account = await getCalendarClient(options.account)
+      if (account instanceof Error) out.fail(account)
+      const { client } = account
 
       const respondResult = await client.respondToEvent({
         calendarId,
@@ -512,7 +540,7 @@ export function registerCalendarCommands(cli: ZeleCli) {
     .action(async (calendarIds, options, ctx) => {
       const out: Output = createOutput(ctx)
       if (!calendarIds || calendarIds.length === 0) {
-        out.error('At least one calendar ID (email) is required')
+        out.error('Pass at least one calendar ID from zele cal list')
         out.exit(1)
       }
       if (!options.from || !options.to) {
@@ -520,8 +548,10 @@ export function registerCalendarCommands(cli: ZeleCli) {
         out.exit(1)
       }
 
-      const { client } = await getCalendarClient(options.account)
-      const tz = await client.getTimezone()
+      const account = await getCalendarClient(options.account)
+      if (account instanceof Error) out.fail(account)
+      const { client } = account
+      const tz = await client.getTimezone(calendarIds[0] ?? 'primary')
       if (tz instanceof Error) out.fail(tz)
 
       const timeMin = parseTimeExpression(options.from, tz)
@@ -533,6 +563,7 @@ export function registerCalendarCommands(cli: ZeleCli) {
         timeMin,
         timeMax,
       })
+      if (results instanceof Error) out.fail(results)
 
       const items = results.map((r) => ({
         calendar: r.calendar,
@@ -565,6 +596,10 @@ function printEventDetail(out: Output, event: CalendarEvent) {
   }
 
   if (event.allDay) doc.all_day = true
+  if (event.recurrenceId) {
+    doc.series_id = event.uid
+    doc.recurrence_id = event.recurrenceId
+  }
   if (event.location) doc.location = event.location
   if (event.description) doc.description = event.description
   if (event.meetLink) doc.meet = event.meetLink

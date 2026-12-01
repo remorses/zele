@@ -4,12 +4,18 @@
 // with a 404 object, like the broken Google objects that made whole-calendar reads fail.
 
 import http from 'node:http'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import type { AddressInfo } from 'node:net'
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 import { CalDavCalendarClient } from './calendar-client.js'
 import { NotFoundError } from './api-utils.js'
 
 const EMAIL = 'me@example.com'
+const FIXTURE_TIMEOUT_MS = 10_000
 const CALENDAR_PATH = `/caldav/v2/${encodeURIComponent(EMAIL)}/events/`
 
 let objects = new Map<string, { data: string; etag: string }>()
@@ -18,6 +24,18 @@ let lastReportBody = ''
 let rejectWrites = false
 let origin = ''
 let serverUrl = ''
+
+test('password CalDAV discovers opaque URLs and uses the stored account through a full event lifecycle', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zele-caldav-test-'))
+  await using cleanup = new AsyncDisposableStack()
+  cleanup.defer(() => fs.rmSync(home, { recursive: true, force: true }))
+  const result = await promisify(execFile)('bun', ['src/test-fixtures/icloud-calendar.ts'], {
+    cwd: path.resolve(import.meta.dirname, '..'),
+    env: { ...process.env, HOME: home, ZELE_TEST_HOME: home },
+    signal: AbortSignal.timeout(FIXTURE_TIMEOUT_MS),
+  })
+  expect(result.stdout).toContain('Password CalDAV discovery, account selection, and event lifecycle verified')
+})
 
 function eventIcs({ uid, summary, start }: { uid: string; summary: string; start: string }): string {
   return [
@@ -118,7 +136,12 @@ beforeEach(() => {
 
 /** New client with calendar discovery already done, so `requests` starts empty. */
 async function readyClient(): Promise<CalDavCalendarClient> {
-  const client = new CalDavCalendarClient({ accessToken: 'token', email: EMAIL, appId: 'test', serverUrl })
+  const client = new CalDavCalendarClient({
+    connection: { type: 'google', accessToken: 'token', serverUrl },
+    email: EMAIL,
+    appId: 'test',
+    signal: AbortSignal.timeout(FIXTURE_TIMEOUT_MS),
+  })
   const tz = await client.getTimezone()
   expect(tz).toBe('Europe/Rome')
   requests = []
@@ -185,7 +208,7 @@ describe('CalDavCalendarClient event reads', () => {
     if (result instanceof Error) throw result
     expect(result.events.map((e) => e.summary)).toEqual(['First', 'Second'])
     expect(requests).toEqual([`REPORT ${CALENDAR_PATH} calendar-query`])
-    expect(lastReportBody).toContain('<c:calendar-data/>')
+    expect(lastReportBody).toContain('<c:expand start="20261101T000000Z" end="20261201T000000Z"/>')
     expect(lastReportBody).toContain('start="20261101T000000Z" end="20261201T000000Z"')
   })
 })

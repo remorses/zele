@@ -2,14 +2,14 @@
     <br/>
     <br/>
     <h3>zele</h3>
-    <p>Email & Calendar CLI — Gmail, Outlook, IMAP/SMTP, Google Calendar. For you and your agents</p>
+    <p>Email & Calendar CLI. Gmail, Outlook, iCloud, IMAP/SMTP. For you and your agents</p>
     <br/>
     <br/>
 </div>
 
 ## Install
 
-Multi-account email and calendar client supporting **Google OAuth**, **Microsoft OAuth** (Outlook / Hotmail), **IMAP/SMTP** (Fastmail, any provider), free **@zele.sh** addresses, and **your own domain on Cloudflare**. SQLite cache, YAML output.
+Multi-account email and calendar client supporting **Google OAuth**, **Microsoft OAuth** (Outlook / Hotmail), **iCloud Mail and Calendar**, **IMAP/SMTP** (Fastmail, any provider), free **@zele.sh** addresses, and **your own domain on Cloudflare**. SQLite cache, YAML output.
 
 All CLI commands work with **Node.js** (v22.16+). The interactive TUI (`zele` with no subcommand) requires [Bun](https://bun.sh) and will auto-spawn it if available.
 
@@ -72,7 +72,7 @@ zele whoami
 
 On a TTY, login stays in the foreground. If the browser runs on another machine, the redirect page to `127.0.0.1` will not load. Copy the full URL from the address bar and paste it into the prompt.
 
-IMAP/SMTP password login is non-interactive.
+For password login in a non-TTY shell, pass the email and app-specific password as flags.
 
 ### Outlook / Hotmail / Microsoft 365
 
@@ -84,6 +84,31 @@ zele login microsoft --email you@outlook.com
 ```
 
 This uses Thunderbird's public Microsoft client ID and a loopback callback on `127.0.0.1`, same pattern as Google login.
+
+### iCloud Mail and Calendar
+
+```bash
+zele login icloud
+```
+
+Enter your iCloud email address and an **app-specific password**. Zele configures IMAP, SMTP, and CalDAV for you. Login checks all three services before saving the account.
+
+Create the password at https://account.apple.com/ under **Sign-In and Security > App-Specific Passwords**. Your Apple Account must have two-factor authentication enabled. Do not use your main Apple Account password.
+
+For non-interactive login:
+
+```bash
+zele login icloud --email you@icloud.com --password "xxxx-xxxx-xxxx-xxxx"
+```
+
+Use the same calendar commands as Google:
+
+```bash
+zele cal list --account you@icloud.com
+zele cal events --account you@icloud.com --all --week
+```
+
+If you connected iCloud Mail with an older version, run `zele login icloud` again to enable calendars.
 
 ### IMAP/SMTP accounts
 
@@ -393,7 +418,7 @@ zele mail filter delete <filter-id>
 
 Creating and deleting filters needs the `gmail.settings.basic` Gmail scope. The default Google login cannot grant it yet, so `create` and `delete` fail with a message that links to the Gmail filter settings. Listing filters works with every login.
 
-### Calendar (Google only)
+### Calendar (Google and iCloud)
 
 ```bash
 zele cal list                     # list calendars
@@ -406,7 +431,15 @@ zele cal respond <event-id>       # accept/decline
 zele cal freebusy                 # check availability
 ```
 
-#### Shared / subscribed calendars
+For **iCloud**, use calendar IDs from `zele cal list` with `--calendar`. These IDs are CalDAV URLs, not email addresses. With one calendar, Zele uses it by default. With several calendars, select one explicitly, or use `cal events --all` to read them all.
+
+CalDAV updates preserve the original recurrence rules, alarms, exceptions, and provider-specific fields. Date-range queries request expanded occurrences with distinct event IDs. Each occurrence also shows `series_id`.
+
+Individual CalDAV occurrence changes and whole-series time changes are not supported. Use your calendar app for those operations. A series ID explicitly selects the whole series for other updates or deletion.
+
+Google Meet links, event colors, and creation with `--recurrence` or `--reminder` require a Google Calendar API account. CalDAV rejects these options instead of silently ignoring them.
+
+#### Google shared / subscribed calendars
 
 Zele uses Google CalDAV for calendar access. By default, Google only syncs calendars you **own** over CalDAV — shared or subscribed calendars (e.g. a partner's calendar) won't appear in `zele cal list` even after accepting the share invitation.
 
@@ -441,9 +474,15 @@ zele profile                      # show account info
 
 All commands support `--account <email>` to filter by account. Without it, commands fetch from all accounts and merge results.
 
+If providers share the same email, copy the account **ID** from `zele whoami` and pass it to `--account`:
+
+```bash
+zele cal list --account 'you@gmail.com#imap_smtp'
+```
+
 Commands that take a Gmail thread ID find the account that has the thread, so they work without `--account`. IMAP IDs repeat between mailboxes and still need it.
 
-Google and IMAP/SMTP accounts work side by side — `mail list` merges results from both. Google-only features (labels, filters, calendar) show a helpful error when used with IMAP accounts.
+Google and IMAP/SMTP accounts work side by side. `mail list` merges results from both. Google-only labels and filters show an error on IMAP accounts. Calendar commands use Google accounts and iCloud accounts connected with `login icloud`.
 
 ### Feature compatibility
 
@@ -458,7 +497,7 @@ Google and IMAP/SMTP accounts work side by side — `mail list` merges results f
 | Date/sender/subject filters | yes | yes | from/to/subject only | no |
 | Labels | yes | no (IMAP uses folders) | no | no |
 | Filters | yes | no | no | no |
-| Calendar | yes | no | no | no |
+| Calendar | yes | iCloud via `login icloud` | no | no |
 | Gmail search operators | full | subset (see table above) | from:, to:, subject:, is:unread | plain text only |
 
 ## Output

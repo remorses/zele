@@ -20,7 +20,7 @@ import { colors as pc } from 'goke'
 import * as orm from 'drizzle-orm'
 import { getDb, schema } from './db.js'
 import { GmailClient } from './gmail-client.js'
-import { CalDavCalendarClient, type CalendarClient } from './calendar-client.js'
+import { CALDAV_TIMEOUT_MS, CalDavCalendarClient, type CalendarClient, type CalDavCredentials } from './calendar-client.js'
 import { GoogleCalendarApiClient } from './google-calendar-client.js'
 import * as errore from 'errore'
 import {
@@ -101,6 +101,7 @@ export interface ImapSmtpCredentials {
   imap?: ImapCredentials
   smtp?: SmtpCredentials
   oauth?: MicrosoftOAuthTokens
+  caldav?: CalDavCredentials
 }
 
 /** Capabilities an account can have. */
@@ -288,6 +289,15 @@ export interface AccountId {
   capabilities: AccountCapability[]
 }
 
+export function accountSelector({ email, appId }: Pick<AccountId, 'email' | 'appId'>): string {
+  return `${email}#${appId}`
+}
+
+function selectAccounts({ accounts, selectors }: { accounts: AccountId[]; selectors?: string[] }) {
+  if (!selectors?.length) return accounts
+  return accounts.filter((account) => selectors.includes(account.email) || selectors.includes(accountSelector(account)))
+}
+
 // ---------------------------------------------------------------------------
 // Login: browser OAuth → save tokens to DB
 // ---------------------------------------------------------------------------
@@ -424,6 +434,7 @@ async function googleTokensViaLoopback({ client, pkce, options }: {
 // ---------------------------------------------------------------------------
 
 export interface LoginImapOptions {
+  signal: AbortSignal
   email: string
   imapHost: string
   imapPort?: number
@@ -438,6 +449,7 @@ export interface LoginImapOptions {
   smtpTls?: boolean
   ca?: string
   insecure?: boolean
+  caldav?: CalDavCredentials
 }
 
 /**
@@ -462,6 +474,8 @@ export async function loginImap(
     smtpTls,
     ca,
     insecure,
+    caldav,
+    signal,
   } = options
 
   const imapPass = imapPassword ?? password
@@ -469,7 +483,19 @@ export async function loginImap(
     return new Error('IMAP password is required (--password or --imap-password)')
   }
 
+  if (caldav) {
+    const calendar = new CalDavCalendarClient({
+      email,
+      appId: IMAP_SMTP_APP_ID,
+      connection: { type: 'basic', ...caldav },
+      signal,
+    })
+    const connected = await calendar.connect()
+    if (connected instanceof Error) return connected
+  }
+
   const credentials: ImapSmtpCredentials = {
+    caldav,
     imap: {
       host: imapHost,
       port: imapPort,
@@ -497,13 +523,14 @@ export async function loginImap(
       await testClient.connect()
       await testClient.logout()
     },
-    catch: (err) => new AuthError({ email, reason: `IMAP connection failed: ${String(err)}` }),
+    catch: (err) => new AuthError({ email, reason: `IMAP connection failed: ${String(err)}`, cause: err }),
   })
   testClient.close()
   if (imapTest instanceof Error) return imapTest
 
   // Configure SMTP if provided
   const capabilities: AccountCapability[] = ['imap']
+  if (caldav) capabilities.push('calendar')
 
   if (smtpHost) {
     const smtpPass = smtpPassword ?? password
@@ -529,13 +556,14 @@ export async function loginImap(
       host: smtpHost,
       port: smtpPort,
       secure: smtpTlsEnabled,
+      requireTLS: !smtpTlsEnabled,
       tls: smtpTlsOptions,
       auth: { user: smtpUser ?? email, pass: smtpPass },
     })
 
     const smtpTest = await errore.tryAsync({
       try: () => transporter.verify(),
-      catch: (err) => new AuthError({ email, reason: `SMTP connection failed: ${String(err)}` }),
+      catch: (err) => new AuthError({ email, reason: `SMTP connection failed: ${String(err)}`, cause: err }),
     })
     if (smtpTest instanceof Error) return smtpTest
 
@@ -573,6 +601,24 @@ export async function loginImap(
   if (upsertResult instanceof Error) return upsertResult
 
   return { email, appId: IMAP_SMTP_APP_ID }
+}
+
+/** One iCloud login validates mail and CalDAV before saving the shared credential. */
+export function loginIcloud({ email, password, signal }: {
+  email: string
+  password: string
+  signal: AbortSignal
+}) {
+  return loginImap({
+    email,
+    password,
+    signal,
+    imapHost: 'imap.mail.me.com',
+    imapPort: 993,
+    smtpHost: 'smtp.mail.me.com',
+    smtpPort: 587,
+    caldav: { serverUrl: 'https://caldav.icloud.com/', username: email, password },
+  })
 }
 
 const OUTLOOK_IMAP_HOST = 'outlook.office365.com'
@@ -839,12 +885,10 @@ export async function getClients(
     throw new Error('No accounts registered. Run: zele login')
   }
 
-  const filtered = accounts && accounts.length > 0
-    ? allAccounts.filter((a) => accounts.includes(a.email))
-    : allAccounts
+  const filtered = selectAccounts({ accounts: allAccounts, selectors: accounts })
 
   if (filtered.length === 0) {
-    const available = allAccounts.map((a) => a.email).join(', ')
+    const available = allAccounts.map(accountSelector).join(', ')
     throw new Error(`No matching accounts. Available: ${available}`)
   }
 
@@ -910,7 +954,7 @@ export async function getClient(
     return clients[0]!
   }
 
-  const emails = clients.map((c) => c.email).join('\n  ')
+  const emails = clients.map(accountSelector).join('\n  ')
   throw new Error(
     `Multiple accounts matched. Specify --account:\n  ${emails}`,
   )
@@ -1000,57 +1044,70 @@ export async function getGmailClient(
 // ---------------------------------------------------------------------------
 
 /**
- * Get authenticated calendar clients for Google accounts only (see createCalendarClient).
- * IMAP/SMTP accounts are silently skipped (calendar requires Google OAuth).
+ * Select accounts by calendar capability, independent of their mail transport.
  */
 export async function getCalendarClients(
   accounts?: string[],
-): Promise<Array<{ email: string; appId: string; client: CalendarClient }>> {
+) {
   const allAccounts = await listAccounts()
   if (allAccounts.length === 0) {
-    throw new Error('No accounts registered. Run: zele login')
+    return new Error('No accounts registered. Run: zele login')
   }
 
-  const filtered = accounts && accounts.length > 0
-    ? allAccounts.filter((a) => accounts.includes(a.email))
-    : allAccounts
+  const filtered = selectAccounts({ accounts: allAccounts, selectors: accounts })
 
   if (filtered.length === 0) {
-    const available = allAccounts.map((a) => a.email).join(', ')
-    throw new Error(`No matching accounts. Available: ${available}`)
+    const available = allAccounts.map(accountSelector).join(', ')
+    return new Error(`No matching accounts. Available: ${available}`)
   }
 
-  // Only Google accounts support calendar
-  const googleAccounts = filtered.filter((a) => a.accountType === 'google')
-  if (googleAccounts.length === 0) {
-    throw new UnsupportedError({
+  const calendarAccounts = filtered.filter((account) => hasCapability(account.capabilities, 'calendar'))
+  if (calendarAccounts.length === 0) {
+    return new UnsupportedError({
       feature: 'Calendar',
       accountType: 'IMAP/SMTP',
-      hint: 'Calendar requires a Google account.',
+      hint: 'Run zele login icloud or log in with a Google account.',
     })
   }
 
-  return Promise.all(
-    googleAccounts.map(async (account) => ({
-      email: account.email,
-      appId: account.appId,
-      client: await createCalendarClient(account),
-    })),
-  )
+  return mapConcurrent(calendarAccounts, async (account) => {
+    const client = await createCalendarClient(account)
+    if (client instanceof Error) return client
+    return { email: account.email, appId: account.appId, client }
+  })
 }
 
 const CALENDAR_EVENTS_SCOPE = 'https://www.googleapis.com/auth/calendar.events'
 
-/** Calendar REST API when the login granted calendar.events (zele's own client),
- *  else CalDAV, which needs the full calendar scope the third-party clients grant. */
-async function createCalendarClient(account: AccountId): Promise<CalendarClient> {
+/** Password CalDAV, or Google's REST/CalDAV client selected by granted scopes. */
+async function createCalendarClient(account: AccountId): Promise<CalendarClient | AuthError> {
+  const signal = AbortSignal.timeout(CALDAV_TIMEOUT_MS)
+  if (account.accountType === 'imap_smtp') {
+    const credentials = await loadImapCredentials(account)
+    if (credentials instanceof Error) return credentials
+    if (!credentials.caldav) return new AuthError({
+      email: account.email,
+      reason: 'Calendar credentials are missing. Run: zele login icloud',
+    })
+    return new CalDavCalendarClient({
+      email: account.email,
+      appId: account.appId,
+      connection: { type: 'basic', ...credentials.caldav },
+      signal,
+    })
+  }
   const auth = await authenticateAccount(account)
   const granted = auth.credentials.scope?.split(' ') ?? []
   if (granted.includes(CALENDAR_EVENTS_SCOPE)) return new GoogleCalendarApiClient({ auth, email: account.email })
 
   const { token } = await auth.getAccessToken()
   if (!token) throw new Error(`Failed to get access token for ${account.email}`)
-  return new CalDavCalendarClient({ accessToken: token, email: account.email, appId: account.appId })
+  return new CalDavCalendarClient({
+    email: account.email,
+    appId: account.appId,
+    connection: { type: 'google', accessToken: token },
+    signal,
+  })
 }
 
 /**
@@ -1059,14 +1116,15 @@ async function createCalendarClient(account: AccountId): Promise<CalendarClient>
  */
 export async function getCalendarClient(
   accounts?: string[],
-): Promise<{ email: string; appId: string; client: CalendarClient }> {
+) {
   const clients = await getCalendarClients(accounts)
+  if (clients instanceof Error) return clients
   if (clients.length === 1) {
     return clients[0]!
   }
 
-  const emails = clients.map((c) => c.email).join('\n  ')
-  throw new Error(
+  const emails = clients.map(accountSelector).join('\n  ')
+  return new Error(
     `Multiple accounts matched. Specify --account:\n  ${emails}`,
   )
 }
@@ -1215,6 +1273,7 @@ async function loadZeleShApi(account: AccountId): Promise<ZeleShApi | AuthError 
   const { apiUrl }: ZeleShAccountTokens = JSON.parse(row.tokens)
   return zeleShApiFor(apiUrl)
 }
+
 
 // ---------------------------------------------------------------------------
 // Cloudflare custom-domain accounts (zele domain setup)

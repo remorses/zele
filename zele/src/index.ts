@@ -3,9 +3,13 @@
 
 export {
   listAccounts,
+  accountSelector,
   getClients,
   getClient,
   login,
+  loginIcloud,
+  getCalendarClient,
+  getCalendarClients,
   logout,
   type AccountId,
   type AccountType,
@@ -26,6 +30,17 @@ export {
 } from './gmail-client.js'
 
 export { ImapSmtpClient } from './imap-smtp-client.js'
+
+export {
+  CalDavCalendarClient,
+  type CalDavConnection,
+  type CalDavCredentials,
+  type CalendarClient,
+  type CalendarEvent,
+  type CalendarListItem,
+  type CreateEventParams,
+  type UpdateEventParams,
+} from './calendar-client.js'
 
 export {
   htmlToMarkdown,

@@ -1,20 +1,19 @@
 // Calendar client interface used by the `zele cal` commands, and its CalDAV implementation.
 // Two implementations, picked per account by its granted scopes (getCalendarClients in auth.ts):
-// - CalDavCalendarClient (this file): Google CalDAV, needs the full `calendar` scope.
-//   Used by the third-party clients (Thunderbird, GNOME, KDE) and custom clients.
+// - CalDavCalendarClient (this file): Google bearer tokens or password-authenticated CalDAV.
 // - GoogleCalendarApiClient (google-calendar-client.ts): Calendar REST API, needs only
 //   `calendar.events` + `calendar.calendarlist.readonly`. Used by zele's own client.
 //
 // CalDAV implementation:
 // Uses tsdav for CalDAV protocol and ts-ics for typed iCalendar parse/generate.
-// Auth: passes a Bearer token via headers (reuses existing google-auth-library OAuth2).
+// Auth: Google bearer tokens or Basic auth with an app-specific password.
 // Google CalDAV endpoint: https://apidata.googleusercontent.com/caldav/v2/
 // Cache is built into the client for stable metadata lookups (calendar list/timezone).
 // Event listing is always fresh so CLI output reflects newly created/updated events.
-// Raw tsdav responses are stored in the cache so the cache is resilient to changes
-// in our own parsed types. Parsing happens at read time.
+// Calendar metadata is cached in SQLite; event objects stay live.
 
 import {
+  createAccount,
   fetchCalendars,
   calendarQuery,
   createCalendarObject,
@@ -32,10 +31,11 @@ import {
   type IcsDateObject,
 } from 'ts-ics'
 import crypto from 'node:crypto'
+import { z } from 'zod'
 import * as errore from 'errore'
 import * as orm from 'drizzle-orm'
 import { getDb, schema } from './db.js'
-import { AuthError, isAuthLikeError, ApiError, NotFoundError, ParseError, MissingDataError } from './api-utils.js'
+import { AuthError, isAuthLikeError, ApiError, NotFoundError, ParseError, MissingDataError, UnsupportedError, mapConcurrent } from './api-utils.js'
 
 /** Boundary helper: wrap a tsdav/CalDAV call, converting auth-like errors to AuthError values.
  *  Non-auth errors are wrapped in ApiError so they remain error values (no throwing).
@@ -44,7 +44,7 @@ function caldavBoundary<T>(email: string, fn: () => Promise<T>) {
   return errore.tryAsync({
     try: fn,
     catch: (err) => isAuthLikeError(err)
-      ? new AuthError({ email, reason: String(err) })
+      ? new AuthError({ email, reason: String(err), cause: err })
       : new ApiError({ reason: String(err), cause: err }),
   })
 }
@@ -95,6 +95,7 @@ export interface CalendarEvent {
   url?: string
   etag?: string
   uid?: string
+  recurrenceId?: string
   ics?: string // raw iCalendar object, patched in place by respondToEvent
 }
 
@@ -178,14 +179,14 @@ export interface RespondParams extends EventRef {
   comment?: string
 }
 
-export type CalendarWriteError = AuthError | ApiError | NotFoundError | MissingDataError | ParseError
+export type CalendarWriteError = AuthError | ApiError | NotFoundError | MissingDataError | ParseError | UnsupportedError
 
 /** What the `zele cal` commands need from a calendar backend. `calendarId` defaults to 'primary'. */
 export interface CalendarClient {
   listCalendars(): Promise<CalendarListItem[] | AuthError | ApiError>
   getTimezone(calendarId?: string): Promise<string | AuthError | ApiError | NotFoundError>
   listEvents(params?: ListEventsParams): Promise<EventListResult | AuthError | ApiError | NotFoundError>
-  getEvent(params: EventRef): Promise<CalendarEvent | AuthError | ApiError | NotFoundError>
+  getEvent(params: EventRef): Promise<CalendarEvent | AuthError | ApiError | NotFoundError | ParseError>
   createEvent(params: CreateEventParams): Promise<CalendarEvent | CalendarWriteError>
   updateEvent(params: UpdateEventParams): Promise<CalendarEvent | CalendarWriteError>
   deleteEvent(params: EventRef): Promise<void | CalendarWriteError>
@@ -194,25 +195,22 @@ export interface CalendarClient {
 
 const FREEBUSY_MAX_EVENTS = 200
 
-/** Busy blocks per calendar from its events. A calendar that fails to load shows as free. */
+/** Never report a failed calendar read as free time. */
 export async function getFreeBusy({ client, calendarIds, timeMin, timeMax }: {
   client: CalendarClient
   calendarIds: string[]
   timeMin: string
   timeMax: string
-}): Promise<FreeBusyResult[]> {
-  return Promise.all(
-    calendarIds.map(async (calendarId) => {
+}) {
+  return mapConcurrent(
+    calendarIds, async (calendarId) => {
       const result = await client.listEvents({ calendarId, timeMin, timeMax, maxResults: FREEBUSY_MAX_EVENTS })
-      if (result instanceof Error) {
-        console.warn(`freebusy: ${calendarId}: ${result.message}`)
-        return { calendar: calendarId, busy: [] }
-      }
+      if (result instanceof Error) return result
       const busy = result.events
         .filter((e) => e.transparency !== 'transparent' && !e.allDay)
         .map((e) => ({ start: e.start, end: e.end }))
       return { calendar: calendarId, busy }
-    }),
+    },
   )
 }
 
@@ -278,14 +276,38 @@ function findEventInObjects(objects: DAVCalendarObject[], eventId: string): Cale
     if (!obj.data) continue
     const events = parseICalData(obj.data, obj)
     if (events instanceof ParseError) continue
-    const match = events.find((e) => e.id === eventId || e.uid === eventId)
+    const match = events.find((e) => e.id === eventId)
     if (match) return match
   }
   return undefined
 }
 
+const OCCURRENCE_ID_PREFIX = 'caldav-instance:'
+const DAY_MS = 86_400_000
+const OCCURRENCE_ID = z.tuple([
+  z.string().min(1),
+  z.string().refine((value) => Number.isFinite(Date.parse(value))),
+])
+
+function decodeCalDavEventId(id: string) {
+  if (!id.startsWith(OCCURRENCE_ID_PREFIX)) return { uid: id, recurrenceId: null }
+  const parsed = errore.try(() => OCCURRENCE_ID.parse(JSON.parse(Buffer.from(id.slice(OCCURRENCE_ID_PREFIX.length), 'base64url').toString())))
+  if (parsed instanceof Error) return new ParseError({ what: 'CalDAV occurrence ID', reason: 'Use an event ID from zele cal events.', cause: parsed })
+  return { uid: parsed[0], recurrenceId: parsed[1] }
+}
+
+function occurrenceWriteError(id: string) {
+  if (!id.startsWith(OCCURRENCE_ID_PREFIX)) return
+  return new UnsupportedError({
+    feature: 'Individual recurring occurrence changes',
+    accountType: 'CalDAV',
+    hint: 'Edit one occurrence in your calendar app. Use series_id only when you intend to change the whole series.',
+  })
+}
+
 /** Convert a single IcsEvent to our CalendarEvent type */
 function icsEventToCalendarEvent(event: IcsEvent, calObj?: DAVCalendarObject): CalendarEvent {
+  const recurrenceId = event.recurrenceId ? icsDateToString(event.recurrenceId.value) : undefined
   const allDay = event.start.type === 'DATE'
 
   const startStr = icsDateToString(event.start)
@@ -344,7 +366,9 @@ function icsEventToCalendarEvent(event: IcsEvent, calObj?: DAVCalendarObject): C
   })
 
   return {
-    id: event.uid,
+    id: recurrenceId
+      ? OCCURRENCE_ID_PREFIX + Buffer.from(JSON.stringify([event.uid, recurrenceId])).toString('base64url')
+      : event.uid,
     summary: event.summary || '(no title)',
     start: startStr,
     end: endDate,
@@ -365,6 +389,7 @@ function icsEventToCalendarEvent(event: IcsEvent, calObj?: DAVCalendarObject): C
     url: calObj?.url,
     etag: calObj?.etag,
     uid: event.uid,
+    recurrenceId,
     ics: calObj?.data,
   }
 }
@@ -383,6 +408,86 @@ function setOwnPartstat(ics: string, email: string, partstat: string): string {
       return [...params, `PARTSTAT=${partstat}`].join(';') + line.slice(i)
     })
     .join('\r\n')
+}
+
+/** Keep physical folding, nested alarms, exceptions, and unknown properties when editing a series. */
+function findICalEvent({ ics, uid }: { ics: string; uid: string }) {
+  const lines = ics.split(/\r?\n(?![ \t])/)
+  let start = -1
+  let depth = 0
+  let properties: string[] = []
+  for (const [index, line] of lines.entries()) {
+    if (line.toUpperCase() === 'BEGIN:VEVENT' && start < 0) {
+      start = index
+      properties = []
+      depth = 0
+      continue
+    }
+    if (start < 0) continue
+    if (line.toUpperCase() === 'END:VEVENT' && depth === 0) {
+      const eventUid = properties.find((value) => /^UID:/i.test(value))?.replace(/\r?\n[ \t]/g, '').slice('UID:'.length)
+      if (eventUid === uid && !properties.some((value) => /^RECURRENCE-ID[;:]/i.test(value))) {
+        return { lines, start, end: index, properties }
+      }
+      start = -1
+      continue
+    }
+    if (/^BEGIN:/i.test(line)) depth++
+    if (depth === 0) properties.push(line)
+    if (/^END:/i.test(line)) depth--
+  }
+  return new ParseError({ what: `event ${uid}`, reason: 'No matching series in the original iCalendar data' })
+}
+
+function icalPropertyName(line: string): string {
+  return line.split(/[;:]/, 1)[0]!.toUpperCase()
+}
+
+function patchICalEvent({ ics, generated, uid, fields, addAttendees, removeAttendees }: {
+  ics: string
+  generated: string
+  uid: string
+  fields: string[]
+  addAttendees?: string[]
+  removeAttendees?: string[]
+}) {
+  const original = findICalEvent({ ics, uid })
+  if (original instanceof Error) return original
+  const replacement = findICalEvent({ ics: generated, uid })
+  if (replacement instanceof Error) return replacement
+  const changed = new Set([...fields, 'DTSTAMP', 'SEQUENCE'])
+  if (changed.has('DTEND')) changed.add('DURATION')
+  if (addAttendees?.length && !original.properties.some((line) => /^ORGANIZER[;:]/i.test(line))) {
+    changed.add('ORGANIZER')
+  }
+  const sequence = original.properties.find((line) => /^SEQUENCE:/i.test(line))?.slice('SEQUENCE:'.length)
+  const nextSequence = Number(sequence ?? 0) + 1
+  const newProperties = replacement.properties.filter((line) => changed.has(icalPropertyName(line)) && !/^SEQUENCE:/i.test(line))
+  newProperties.push(`SEQUENCE:${nextSequence}`)
+
+  if (addAttendees || removeAttendees) {
+    changed.add('ATTENDEE')
+    const removed = new Set(removeAttendees?.map((email) => email.toLowerCase()))
+    const attendeeEmail = (line: string) => line.replace(/\r?\n[ \t]/g, '').match(/:mailto:(.*)$/i)?.[1]?.toLowerCase()
+    const kept = original.properties.filter((line) => /^ATTENDEE[;:]/i.test(line) && !removed.has(attendeeEmail(line) ?? ''))
+    const existing = new Set(kept.map(attendeeEmail))
+    const additions = replacement.properties.filter((line) => /^ATTENDEE[;:]/i.test(line) && !existing.has(attendeeEmail(line)))
+    newProperties.push(...kept, ...additions)
+  }
+
+  let depth = 0
+  const content = original.lines.slice(original.start + 1, original.end).filter((line) => {
+    if (/^BEGIN:/i.test(line)) depth++
+    const keep = depth !== 0 || !changed.has(icalPropertyName(line))
+    if (/^END:/i.test(line)) depth--
+    return keep
+  })
+  return [
+    ...original.lines.slice(0, original.start + 1),
+    ...content,
+    ...newProperties,
+    ...original.lines.slice(original.end),
+  ].join('\r\n')
 }
 
 /** Parse all events from a raw iCal data string using ts-ics.
@@ -477,6 +582,17 @@ function extractTimezone(tz?: string): string {
 // ---------------------------------------------------------------------------
 
 const GOOGLE_CALDAV_URL = 'https://apidata.googleusercontent.com/caldav/v2/'
+export const CALDAV_TIMEOUT_MS = 60_000
+
+export interface CalDavCredentials {
+  serverUrl: string
+  username: string
+  password: string
+}
+
+export type CalDavConnection =
+  | { type: 'google'; accessToken: string; serverUrl?: string }
+  | ({ type: 'basic' } & CalDavCredentials)
 
 const TTL = {
   CALENDAR_LIST: 30 * 60 * 1000, // 30 minutes
@@ -487,29 +603,37 @@ function isExpired(createdAt: Date, ttlMs: number): boolean {
 }
 
 export class CalDavCalendarClient implements CalendarClient {
-  private headers: Record<string, string>
+  private readonly headers: Record<string, string>
   private email: string
   private appId: string
   private serverUrl: string
+  private connectionType: CalDavConnection['type']
+  private signal: AbortSignal
   private calendarCache: DAVCalendar[] | null = null
   private timezoneCache: Record<string, string> = {}
 
-  constructor({ accessToken, email, appId, serverUrl = GOOGLE_CALDAV_URL }: {
-    accessToken: string
+  constructor({ connection, email, appId, signal }: {
+    connection: CalDavConnection
     email: string
     appId: string
-    /** CalDAV root URL ending with `/`. Tests point it at a local server. */
-    serverUrl?: string
+    signal: AbortSignal
   }) {
-    this.headers = { Authorization: `Bearer ${accessToken}` }
+    this.headers = {
+      Authorization: connection.type === 'google'
+        ? `Bearer ${connection.accessToken}`
+        : `Basic ${Buffer.from(`${connection.username}:${connection.password}`).toString('base64')}`,
+    }
     this.email = email
     this.appId = appId
-    this.serverUrl = serverUrl
+    this.serverUrl = connection.serverUrl ?? GOOGLE_CALDAV_URL
+    this.connectionType = connection.type
+    this.signal = signal
   }
 
-  /** Update the access token (e.g. after refresh) */
-  updateAccessToken(token: string) {
-    this.headers = { Authorization: `Bearer ${token}` }
+  /** Validate credentials and discover calendars without writing account state. */
+  async connect(): Promise<void | AuthError | ApiError> {
+    const calendars = await this.fetchDAVCalendars()
+    if (calendars instanceof Error) return calendars
   }
 
   // =========================================================================
@@ -564,21 +688,33 @@ export class CalDavCalendarClient implements CalendarClient {
   private async fetchDAVCalendars(): Promise<DAVCalendar[] | AuthError | ApiError> {
     if (this.calendarCache) return this.calendarCache
 
-    const calendars = await caldavBoundary(this.email, () =>
-      fetchCalendars({
-        account: {
+    const account = this.connectionType === 'google'
+      ? {
           serverUrl: this.serverUrl,
           rootUrl: this.serverUrl,
-          accountType: 'caldav',
+          accountType: 'caldav' as const,
           homeUrl: `${this.serverUrl}${this.email}/`,
-        },
+        }
+      : await caldavBoundary(this.email, () => createAccount({
+          account: { serverUrl: this.serverUrl, accountType: 'caldav' },
+          headers: this.headers,
+          loadCollections: false,
+          loadObjects: false,
+          fetchOptions: { signal: this.signal },
+        }))
+    if (account instanceof Error) return account
+
+    const calendars = await caldavBoundary(this.email, () =>
+      fetchCalendars({
+        account,
         headers: this.headers,
+        fetchOptions: { signal: this.signal },
       }),
     )
     if (calendars instanceof Error) return calendars
 
-    this.calendarCache = calendars
-    return calendars
+    this.calendarCache = calendars.filter((calendar) => !calendar.components?.length || calendar.components.includes('VEVENT'))
+    return this.calendarCache
   }
 
   /** Fetch event objects with their data in one calendar-query REPORT.
@@ -592,7 +728,12 @@ export class CalDavCalendarClient implements CalendarClient {
     const responses = await caldavBoundary(this.email, () =>
       calendarQuery({
         url: calendar.url,
-        props: { 'd:getetag': {}, 'c:calendar-data': {} },
+        props: {
+          'd:getetag': {},
+          'c:calendar-data': timeRange
+            ? { 'c:expand': { _attributes: { start: caldavTime(timeRange.start), end: caldavTime(timeRange.end) } } }
+            : {},
+        },
         filters: {
           'comp-filter': {
             _attributes: { name: 'VCALENDAR' },
@@ -606,6 +747,7 @@ export class CalDavCalendarClient implements CalendarClient {
         },
         depth: '1',
         headers: this.headers,
+        fetchOptions: { signal: this.signal },
       }),
     )
     if (responses instanceof Error) return responses
@@ -619,7 +761,7 @@ export class CalDavCalendarClient implements CalendarClient {
 
   /** GET one calendar object by URL. Returns undefined when nothing is stored there. */
   private async fetchCalendarObject(url: string): Promise<DAVCalendarObject | undefined | AuthError | ApiError> {
-    const res = await caldavBoundary(this.email, () => fetch(url, { headers: this.headers }))
+    const res = await caldavBoundary(this.email, () => fetch(url, { headers: this.headers, signal: this.signal }))
     if (res instanceof Error) return res
     if (res.status === 404) return undefined
     const statusError = responseError({ email: this.email, res, what: `GET ${url}` })
@@ -630,22 +772,27 @@ export class CalDavCalendarClient implements CalendarClient {
     return { url, etag: res.headers.get('etag') ?? undefined, data }
   }
 
-  /** Resolve a calendarId to a DAVCalendar. 'primary' maps to the user's email. */
+  private calendarId(calendar: DAVCalendar): string {
+    if (this.connectionType === 'basic') return calendar.url
+    const parts = new URL(calendar.url).pathname.replace(/\/$/, '').split('/')
+    const eventsIndex = parts.lastIndexOf('events')
+    return decodeURIComponent(parts[eventsIndex > 0 ? eventsIndex - 1 : parts.length - 1]!)
+  }
+
+  /** CalDAV has no universal primary calendar. Never pick an arbitrary calendar for writes. */
   private async resolveCalendar(calendarId: string): Promise<DAVCalendar | AuthError | ApiError | NotFoundError> {
     const calendars = await this.fetchDAVCalendars()
     if (calendars instanceof Error) return calendars
 
-    // 'primary' = the user's own calendar (URL contains their email)
-    const targetId = calendarId === 'primary' ? this.email : calendarId
-
-    const match = calendars.find((c) => {
-      const urlLower = c.url.toLowerCase()
-      return urlLower.includes(`/${encodeURIComponent(targetId).toLowerCase()}/`) ||
-        urlLower.includes(`/${targetId.toLowerCase()}/`)
-    })
+    const targetId = calendarId === 'primary' && this.connectionType === 'google' ? this.email : calendarId
+    const match = calendarId === 'primary' && this.connectionType === 'basic'
+      ? calendars.length === 1 ? calendars[0] : undefined
+      : calendars.find((calendar) => this.connectionType === 'google'
+          ? this.calendarId(calendar).toLowerCase() === targetId.toLowerCase()
+          : this.calendarId(calendar) === targetId)
 
     if (!match) {
-      return new NotFoundError({ resource: `calendar "${calendarId}". Available: ${calendars.map((c) => c.displayName || c.url).join(', ')}` })
+      return new NotFoundError({ resource: `calendar "${calendarId}". Use --calendar with an id from zele cal list. Available: ${calendars.map((c) => this.calendarId(c)).join(', ')}` })
     }
 
     return match
@@ -664,22 +811,18 @@ export class CalDavCalendarClient implements CalendarClient {
     if (calendars instanceof Error) return calendars
 
     const result = calendars.map((cal) => {
-      // Extract calendar ID from URL
-      // URL looks like: https://apidata.googleusercontent.com/caldav/v2/user%40gmail.com/events/
-      const urlParts = cal.url.replace(/\/$/, '').split('/')
-      const eventsIdx = urlParts.indexOf('events')
-      const idEncoded = eventsIdx > 0 ? urlParts[eventsIdx - 1]! : urlParts[urlParts.length - 1]!
-      const id = decodeURIComponent(idEncoded)
-
-      const isPrimary = id.toLowerCase() === this.email.toLowerCase()
+      const id = this.calendarId(cal)
+      const isPrimary = this.connectionType === 'google'
+        ? id.toLowerCase() === this.email.toLowerCase()
+        : calendars.length === 1
 
       return {
         id,
         summary: typeof cal.displayName === 'string'
           ? cal.displayName
-          : (cal.displayName as any)?._text ?? id,
+          : typeof cal.displayName?._text === 'string' ? cal.displayName._text : id,
         primary: isPrimary,
-        role: 'owner',
+        role: this.connectionType === 'google' ? 'owner' : 'unknown',
         timezone: extractTimezone(cal.timezone),
         backgroundColor: cal.calendarColor ?? '',
       }
@@ -708,8 +851,7 @@ export class CalDavCalendarClient implements CalendarClient {
       // extractTimezone returned UTC as default — check calendar list for a better match
       const calendars = await this.listCalendars()
       if (calendars instanceof Error) return calendars
-      const target = calendarId === 'primary' ? this.email : calendarId
-      const match = calendars.find((c) => c.id.toLowerCase() === target.toLowerCase())
+      const match = calendars.find((c) => c.id === this.calendarId(cal))
       if (match?.timezone && match.timezone !== 'UTC') tz = match.timezone
     }
     this.timezoneCache[calendarId] = tz
@@ -768,9 +910,27 @@ export class CalDavCalendarClient implements CalendarClient {
     return result
   }
 
-  async getEvent({ calendarId = 'primary', eventId }: EventRef): Promise<CalendarEvent | AuthError | ApiError | NotFoundError> {
+  async getEvent({ calendarId = 'primary', eventId }: EventRef): Promise<CalendarEvent | AuthError | ApiError | NotFoundError | ParseError> {
+    const reference = decodeCalDavEventId(eventId)
+    if (reference instanceof Error) return reference
     const cal = await this.resolveCalendar(calendarId)
     if (cal instanceof Error) return cal
+
+    if (reference.recurrenceId) {
+      const series = await this.getEvent({ calendarId, eventId: reference.uid })
+      if (series instanceof Error) return series
+      if (series.ics && series.url) {
+        const exception = findEventInObjects([{ data: series.ics, url: series.url, etag: series.etag }], eventId)
+        if (exception) return exception
+      }
+      const start = Date.parse(reference.recurrenceId)
+      const objects = await this.queryCalendarObjects({
+        calendar: cal,
+        timeRange: { start: new Date(start).toISOString(), end: new Date(start + DAY_MS).toISOString() },
+      })
+      if (objects instanceof Error) return objects
+      return findEventInObjects(objects, eventId) ?? new NotFoundError({ resource: `occurrence "${eventId}"` })
+    }
 
     // Fast path: Google and zele store events at <encoded uid>.ics
     const direct = await this.fetchCalendarObject(eventObjectUrl(cal.url, eventId))
@@ -803,6 +963,17 @@ export class CalDavCalendarClient implements CalendarClient {
     visibility,
     transparency,
   }: CreateEventParams): Promise<CalendarEvent | CalendarWriteError> {
+    if (withMeet) return new UnsupportedError({
+      feature: 'Google Meet creation',
+      accountType: 'CalDAV',
+      hint: 'Omit --meet or use a Google Calendar API account.',
+    })
+    const unsupported = recurrence?.length ? '--recurrence' : reminders?.length ? '--reminder' : colorId !== undefined ? '--color' : null
+    if (unsupported) return new UnsupportedError({
+      feature: unsupported,
+      accountType: 'CalDAV',
+      hint: `Omit ${unsupported} or use a Google Calendar API account.`,
+    })
     const cal = await this.resolveCalendar(calendarId)
     if (cal instanceof Error) return cal
     const uid = generateUID()
@@ -829,6 +1000,7 @@ export class CalDavCalendarClient implements CalendarClient {
         filename: `${encodeURIComponent(uid)}.ics`,
         iCalString,
         headers: this.headers,
+        fetchOptions: { signal: this.signal },
       }),
     )
     if (createResult instanceof Error) return createResult
@@ -860,10 +1032,30 @@ export class CalDavCalendarClient implements CalendarClient {
     visibility,
     transparency,
   }: UpdateEventParams): Promise<CalendarEvent | CalendarWriteError> {
+    const occurrenceError = occurrenceWriteError(eventId)
+    if (occurrenceError) return occurrenceError
+    if (withMeet) return new UnsupportedError({
+      feature: 'Google Meet creation',
+      accountType: 'CalDAV',
+      hint: 'Omit --meet or use a Google Calendar API account.',
+    })
+    if (colorId !== undefined) return new UnsupportedError({
+      feature: '--color',
+      accountType: 'CalDAV',
+      hint: 'Omit --color or use a Google Calendar API account.',
+    })
     const existing = await this.getEvent({ calendarId, eventId })
     if (existing instanceof Error) return existing
-    if (!existing.url || !existing.etag) {
-      return new MissingDataError({ what: 'CalDAV URL or etag', resource: `event ${eventId}` })
+    if (!existing.url || !existing.etag || !existing.ics) {
+      return new MissingDataError({ what: 'CalDAV URL, etag, or original iCalendar data', resource: `event ${eventId}` })
+    }
+    if ((start !== undefined || end !== undefined || allDay !== undefined) &&
+      /^(RRULE|RDATE|EXDATE|RECURRENCE-ID)[;:]/im.test(existing.ics)) {
+      return new UnsupportedError({
+        feature: 'Moving or resizing a recurring series',
+        accountType: 'CalDAV',
+        hint: 'Change recurring dates and times in your calendar app so exceptions stay aligned.',
+      })
     }
 
     // Handle attendee add/remove
@@ -885,7 +1077,7 @@ export class CalDavCalendarClient implements CalendarClient {
       }
     }
 
-    const iCalString = buildICalString({
+    const generated = buildICalString({
       uid: existing.uid ?? eventId,
       summary: summary ?? existing.summary,
       start: start ?? existing.start,
@@ -896,14 +1088,32 @@ export class CalDavCalendarClient implements CalendarClient {
       attendees: mergedAttendees.length > 0 ? mergedAttendees : undefined,
       transparency: transparency ?? existing.transparency,
       visibility: visibility ?? existing.visibility,
-      sequence: 1,
       organizer: { email: this.email },
     })
+    const fields = [
+      ...(summary !== undefined ? ['SUMMARY'] : []),
+      ...(start !== undefined || allDay !== undefined ? ['DTSTART'] : []),
+      ...(end !== undefined || allDay !== undefined ? ['DTEND'] : []),
+      ...(description !== undefined ? ['DESCRIPTION'] : []),
+      ...(location !== undefined ? ['LOCATION'] : []),
+      ...(visibility !== undefined ? ['CLASS'] : []),
+      ...(transparency !== undefined ? ['TRANSP'] : []),
+    ]
+    const iCalString = patchICalEvent({
+      ics: existing.ics,
+      generated,
+      uid: existing.uid ?? eventId,
+      fields,
+      addAttendees,
+      removeAttendees,
+    })
+    if (iCalString instanceof Error) return iCalString
 
     const updateResult = await caldavBoundary(this.email, () =>
       updateCalendarObject({
         calendarObject: { url: existing.url!, data: iCalString, etag: existing.etag },
         headers: this.headers,
+        fetchOptions: { signal: this.signal },
       }),
     )
     if (updateResult instanceof Error) return updateResult
@@ -915,12 +1125,14 @@ export class CalDavCalendarClient implements CalendarClient {
     const event = events[0]
     if (!event) return new ParseError({ what: 'updated event', reason: 'iCal round-trip produced no events' })
     event.url = existing.url
-    event.etag = existing.etag
+    event.etag = updateResult.headers.get('etag') ?? undefined
 
     return event
   }
 
   async deleteEvent({ calendarId = 'primary', eventId }: EventRef): Promise<void | CalendarWriteError> {
+    const occurrenceError = occurrenceWriteError(eventId)
+    if (occurrenceError) return occurrenceError
     const existing = await this.getEvent({ calendarId, eventId })
     if (existing instanceof Error) return existing
     if (!existing.url) {
@@ -931,6 +1143,7 @@ export class CalDavCalendarClient implements CalendarClient {
       deleteCalendarObject({
         calendarObject: { url: existing.url!, etag: existing.etag },
         headers: this.headers,
+        fetchOptions: { signal: this.signal },
       }),
     )
     if (deleteResult instanceof Error) return deleteResult
@@ -944,6 +1157,8 @@ export class CalDavCalendarClient implements CalendarClient {
     status,
     comment,
   }: RespondParams): Promise<CalendarEvent | CalendarWriteError> {
+    const occurrenceError = occurrenceWriteError(eventId)
+    if (occurrenceError) return occurrenceError
     const existing = await this.getEvent({ calendarId, eventId })
     if (existing instanceof Error) return existing
     if (!existing.url || !existing.etag) {
@@ -962,6 +1177,7 @@ export class CalDavCalendarClient implements CalendarClient {
       updateCalendarObject({
         calendarObject: { url: existing.url!, data: iCalString, etag: existing.etag },
         headers: this.headers,
+        fetchOptions: { signal: this.signal },
       }),
     )
     if (respondResult instanceof Error) return respondResult

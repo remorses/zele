@@ -1,4 +1,4 @@
-// Auth commands: login, login imap, login microsoft, login zele, logout, logout zele, whoami.
+// Auth commands: login, login icloud, login imap, login microsoft, login zele, logout, logout zele, whoami.
 // Manages authentication for zele (Google OAuth, Microsoft OAuth, IMAP/SMTP, zele.sh).
 // Supports multiple accounts: login adds accounts, logout removes one.
 
@@ -8,12 +8,57 @@ import { z } from 'zod'
 import * as errore from 'errore'
 import { isAgent, type GokeExecutionContext } from 'goke'
 import * as clack from '@clack/prompts'
-import { login, loginImap, loginMicrosoft, logout, listAccounts, getAuthStatuses, getZeleShSession, listZeleShAccounts, removeZeleShSession } from '../auth.js'
+import { accountSelector, login, loginIcloud, loginImap, loginMicrosoft, logout, listAccounts, getAuthStatuses, getZeleShSession, listZeleShAccounts, removeZeleShSession } from '../auth.js'
 import { runZeleLogin } from './inbox.js'
 import { resolveZeleApiUrl } from '../zele-sh-client.js'
 import { closeDb } from '../db.js'
 import { createOutput, type Output } from '../output.js'
 import { LOGIN_TIMEOUT_MS, type BrowserAuthOptions } from '../oauth-callback-server.js'
+
+const APPLE_ACCOUNT_URL = 'https://account.apple.com/'
+const ICLOUD_EMAIL = z.string().trim().email()
+
+async function runIcloudLogin(out: Output, options: { email?: string; password?: string }) {
+  const interactive = !isAgent && process.stdin.isTTY
+  out.hint(`Create an app-specific password at ${APPLE_ACCOUNT_URL}`)
+  out.hint('Open Sign-In and Security > App-Specific Passwords > Generate an app-specific password. Two-factor authentication is required.')
+
+  let email = options.email?.trim()
+  if (email && !ICLOUD_EMAIL.safeParse(email).success) {
+    out.fail(new Error('Enter a valid iCloud email address. Run: zele login icloud --email you@icloud.com'))
+  }
+  if (!email) {
+    if (!interactive) out.fail(new Error('Missing --email. Run: zele login icloud --email you@icloud.com --password <app-specific-password>'))
+    const value = await clack.text({
+      message: 'iCloud email address',
+      placeholder: 'you@icloud.com',
+      validate: (value) => ICLOUD_EMAIL.safeParse(value?.trim()).success ? undefined : 'Enter a valid email address',
+    })
+    if (clack.isCancel(value)) return
+    email = value.trim()
+  }
+
+  let password = options.password?.trim()
+  if (!password) {
+    if (!interactive) out.fail(new Error('Missing --password. Run: zele login icloud --email you@icloud.com --password <app-specific-password>'))
+    const value = await clack.password({
+      message: 'App-specific password (not your Apple Account password)',
+      validate: (value) => value?.trim() ? undefined : 'Enter your app-specific password',
+    })
+    if (clack.isCancel(value)) return
+    password = value.trim()
+  }
+
+  out.hint('Testing iCloud Calendar, IMAP, and SMTP connections...')
+  const result = await loginIcloud({
+    email,
+    password,
+    signal: AbortSignal.timeout(LOGIN_TIMEOUT_MS),
+  })
+  if (result instanceof Error) out.fail(result)
+  out.success(`Authenticated ${result.email} (iCloud Mail + Calendar)`)
+  await closeDb()
+}
 
 async function runBrowserOAuth(
   ctx: GokeExecutionContext,
@@ -57,13 +102,14 @@ async function runBrowserOAuth(
 
 export function registerAuthCommands(cli: ZeleCli) {
   cli
-    .command('login', 'Authenticate with Google, Outlook, IMAP/SMTP, or zele.sh')
+    .command('login', 'Authenticate with Google, Outlook, iCloud, IMAP/SMTP, or zele.sh')
     .option(
       '--method [method]',
-      z.enum(['google', 'imap', 'microsoft', 'zele']).optional().describe('Authentication method (google, microsoft, imap, zele)'),
+      z.enum(['google', 'imap', 'microsoft', 'icloud', 'zele']).optional().describe('Authentication method (google, microsoft, icloud, imap, zele)'),
     )
     .example('zele login --method google')
     .example('zele login --method microsoft')
+    .example('zele login icloud')
     .example('zele login --method zele')
     .example('zele login imap')
     .action(async (options, ctx) => {
@@ -72,7 +118,7 @@ export function registerAuthCommands(cli: ZeleCli) {
 
       if (!method) {
         if (isAgent || !process.stdin.isTTY) {
-          out.error('Run non-interactively with: zele login --method google|imap|microsoft|zele')
+          out.error('Run non-interactively with: zele login --method google|imap|microsoft|icloud|zele')
           out.exit(1)
         }
 
@@ -81,6 +127,7 @@ export function registerAuthCommands(cli: ZeleCli) {
           options: [
             { value: 'google', label: 'Google', hint: 'opens browser for OAuth' },
             { value: 'microsoft', label: 'Outlook / Hotmail', hint: 'opens browser for Microsoft OAuth' },
+            { value: 'icloud', label: 'iCloud Mail + Calendar', hint: 'email and app-specific password' },
             { value: 'zele', label: 'zele.sh inbox', hint: 'free permanent @zele.sh address, owned by your Gmail' },
             { value: 'imap', label: 'Other', hint: 'IMAP/SMTP with password' },
           ],
@@ -100,6 +147,11 @@ export function registerAuthCommands(cli: ZeleCli) {
         return
       }
 
+      if (method === 'icloud') {
+        await runIcloudLogin(out, {})
+        return
+      }
+
       if (method === 'microsoft') {
         await runBrowserOAuth(ctx, (authOptions) => loginMicrosoft(authOptions))
         return
@@ -111,6 +163,17 @@ export function registerAuthCommands(cli: ZeleCli) {
       }
 
       await runBrowserOAuth(ctx, (authOptions) => login(authOptions))
+    })
+
+  cli
+    .command('login icloud', 'Add iCloud Mail and Calendar with your email and an app-specific password')
+    .option('--email [email]', ICLOUD_EMAIL.optional().describe('iCloud Mail email address'))
+    .option('--password [password]', z.string().optional().describe(`App-specific password from ${APPLE_ACCOUNT_URL}`))
+    .example('zele login icloud')
+    .example('zele login icloud --email you@icloud.com --password "xxxx-xxxx-xxxx-xxxx"')
+    .action(async (options, ctx) => {
+      const out: Output = createOutput(ctx)
+      await runIcloudLogin(out, options)
     })
 
   cli
@@ -162,11 +225,17 @@ export function registerAuthCommands(cli: ZeleCli) {
           options: [
             { value: 'fastmail', label: 'Fastmail', hint: 'imap.fastmail.com' },
             { value: 'gmail', label: 'Gmail', hint: 'imap.gmail.com (app password required)' },
+            { value: 'icloud', label: 'iCloud Mail + Calendar', hint: 'app-specific password required' },
             { value: 'outlook', label: 'Outlook / Hotmail', hint: 'use zele login microsoft (password IMAP is disabled)' },
             { value: 'custom', label: 'Custom', hint: 'enter IMAP/SMTP hosts manually' },
           ],
         })
         if (clack.isCancel(provider)) out.exit(0)
+
+        if (provider === 'icloud') {
+          await runIcloudLogin(out, { email, password: options.imapPassword ?? options.password })
+          return
+        }
 
         if (provider === 'outlook') {
           out.hint('Outlook password IMAP is disabled. Starting Microsoft OAuth...')
@@ -263,6 +332,7 @@ export function registerAuthCommands(cli: ZeleCli) {
       out.hint('Testing IMAP connection...')
 
       const result = await loginImap({
+        signal: AbortSignal.timeout(LOGIN_TIMEOUT_MS),
         email,
         imapHost: imapHost!,
         imapPort: imapPort ? Number(imapPort) : undefined,
@@ -422,6 +492,7 @@ export function registerAuthCommands(cli: ZeleCli) {
 
       out.printList(
         statuses.map((s) => ({
+          id: accountSelector(s),
           email: s.email,
           type: s.accountType,
           capabilities: s.capabilities.join(', '),
