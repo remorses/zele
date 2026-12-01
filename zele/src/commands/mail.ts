@@ -136,7 +136,7 @@ export function registerMailCommands(cli: ZeleCli) {
     .option('--limit [limit]', 'Max threads to show (default: 20)')
     .option('--page <page>', 'Pagination token (requires --account, only works for a single account)')
     .option('--label <label>', 'Filter by label name')
-    .option('--filter <filter>', 'Provider search filter. Google supports Gmail syntax; Cloudflare uses plain substring text in indexed from/to/subject fields')
+    .option('--filter <filter>', 'Provider search filter. Google supports Gmail syntax. Cloudflare supports from:, to:, subject:, deliveredto: and plain words as substrings of indexed header and delivery fields')
     .action(async (options, ctx) => {
       const out: Output = createOutput(ctx)
       // `options.folder` / `options.limit` are `string | undefined` now.
@@ -215,7 +215,8 @@ export function registerMailCommands(cli: ZeleCli) {
         .slice(0, limit)
 
       if (merged.length === 0) {
-        out.printList([], { summary: 'No threads found' })
+        // A filtered Cloudflare scan can end with no match but more mail to check.
+        out.printList([], { summary: 'No threads found', nextPage: allResults[0]?.result.nextPageToken })
         return
       }
 
@@ -234,6 +235,7 @@ export function registerMailCommands(cli: ZeleCli) {
             from: formatSender(t.from),
             ...(to ? { to } : {}),
             ...(cc ? { cc } : {}),
+            ...(t.deliveredTo ? { delivered_to: t.deliveredTo } : {}),
             subject: t.subject,
             snippet: t.snippet,
             date: formatDate(t.date),
@@ -253,7 +255,7 @@ export function registerMailCommands(cli: ZeleCli) {
   // =========================================================================
 
   cli
-    .command('mail search <query>', 'Search email threads. Google supports Gmail query syntax. Cloudflare searches inbox header fields with plain substring text, not operators; use `mail list --folder <folder> --filter <text>` for other folders. See https://support.google.com/mail/answer/7190')
+    .command('mail search <query>', 'Search email threads. Google supports Gmail query syntax. Cloudflare searches the inbox with from:, to:, subject:, deliveredto: and plain words as substrings of indexed fields; use `mail list --folder <folder> --filter <text>` for other folders. See https://support.google.com/mail/answer/7190')
     .option('--limit [limit]', 'Max results to show (default: 20)')
     .option('--page <page>', 'Pagination token (requires --account, only works for a single account)')
     .action(async (query, options, ctx) => {
@@ -305,7 +307,7 @@ export function registerMailCommands(cli: ZeleCli) {
         .slice(0, limit)
 
       if (merged.length === 0) {
-        out.printList([], { summary: `No results for "${query}"` })
+        out.printList([], { summary: `No results for "${query}"`, nextPage: allResults[0]?.result.nextPageToken })
         return
       }
 
@@ -324,6 +326,7 @@ export function registerMailCommands(cli: ZeleCli) {
             from: formatSender(t.from),
             ...(to ? { to } : {}),
             ...(cc ? { cc } : {}),
+            ...(t.deliveredTo ? { delivered_to: t.deliveredTo } : {}),
             subject: t.subject,
             snippet: t.snippet,
             date: formatDate(t.date),

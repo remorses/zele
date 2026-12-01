@@ -37,31 +37,42 @@ export const BUCKET_NAME = 'zele-domain-mail'
 /** Written to the bucket on creation. A same-named bucket without it is not ours. */
 const BUCKET_MARKER_KEY = '.zele'
 /** Bump only when WORKER_JS changes. Setup redeploys older Workers and refuses to downgrade newer ones. */
-export const WORKER_VERSION = 2
+export const WORKER_VERSION = 3
 const WORKER_VERSION_BINDING = 'ZELE_WORKER_VERSION'
 const WORKER_COMPATIBILITY_DATE = '2026-11-01'
 
 /** Stamps count down from this, so a lexicographic R2 list returns the newest mail first. */
 const MAX_STAMP_MS = 9_999_999_999_999
 const STAMP_DIGITS = 13
+/** 13 reversed-time digits, then 8 random hex digits. Assigned once; moves between folders keep it. */
+const STAMP_PATTERN = /^\d{13}-[0-9a-f]{8}$/
 
 /**
  * List fields of a message, kept in its R2 key: <domain>/<folder>/<stamp>.<index>.
  * The REST API cannot write custom metadata, so the key is the only index that both
  * the Worker and the CLI can write, and that survives moves between folders.
- * Values are raw header values (RFC 2047 words stay encoded); the CLI decodes them.
+ * Header values (f, t, c, s, r) are raw and untrusted (RFC 2047 words stay encoded).
+ * Envelope values come from Cloudflare or from zele itself, never from headers:
+ * rt is the SMTP RCPT TO of received mail (the address on our domain that got it),
+ * mf the SMTP MAIL FROM (received: the sender's bounce address, unauthenticated;
+ * Sent copies: our From address). Received mail always has rt, Sent copies never do.
  */
-export type KeyIndex = { f?: string; t?: string; c?: string; s?: string; r?: string; m?: 1 }
+export type KeyIndex = { f?: string; t?: string; c?: string; s?: string; r?: string; m?: 1; rt?: string; mf?: string }
+export type KeyEnvelope = { rt?: string; mf?: string }
+const INDEX_TEXT_FIELDS = ['f', 't', 'c', 's', 'r', 'rt', 'mf'] as const
 
 /**
- * Builds the key index from header lookups. Self-contained: WORKER_JS embeds its source.
- * R2 keys hold 1024 bytes, so long fields are cut until the base64url text fits.
+ * Builds the key index from header lookups and envelope addresses. Self-contained: WORKER_JS embeds its source.
+ * R2 keys hold 1024 bytes, so header fields are cut until the base64url text fits. Envelope
+ * addresses (at most 254 chars each) are never cut, so they always fit.
  */
-export function encodeKeyIndex(get: (name: string) => string | null | undefined): string {
+export function encodeKeyIndex({ get, envelope }: { get: (name: string) => string | null | undefined; envelope: KeyEnvelope }): string {
   const MAX_INDEX_CHARS = 800
   const MAX_FIELD_CHARS = 200
-  const clean = (name: string) => (get(name) ?? '').replace(/\s+/g, ' ').trim().slice(0, MAX_FIELD_CHARS)
-  const index: Record<string, string | number> = { f: clean('from'), t: clean('to'), c: clean('cc'), s: clean('subject'), r: clean('in-reply-to') }
+  const MAX_ADDRESS_CHARS = 254
+  const clean = (name: string) => (get(name) ?? '').replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, MAX_FIELD_CHARS)
+  const address = (value: string | undefined) => (value && value.length <= MAX_ADDRESS_CHARS && !/[\s\u0000-\u001f\u007f]/.test(value) ? value : '')
+  const index: Record<string, string | number> = { rt: address(envelope.rt), mf: address(envelope.mf), f: clean('from'), t: clean('to'), c: clean('cc'), s: clean('subject'), r: clean('in-reply-to') }
   if (/multipart\/mixed/i.test(get('content-type') ?? '')) index.m = 1
   const encode = () => {
     const json = JSON.stringify(Object.fromEntries(Object.entries(index).filter(([, value]) => value !== '')))
@@ -71,18 +82,28 @@ export function encodeKeyIndex(get: (name: string) => string | null | undefined)
   }
   let encoded = encode()
   for (const field of ['c', 't', 's', 'r', 'f']) {
-    if (encoded.length <= MAX_INDEX_CHARS) break
-    const value = String(index[field] ?? '')
-    index[field] = value.slice(0, Math.max(0, value.length - Math.ceil((encoded.length - MAX_INDEX_CHARS) * 0.75) - 4))
-    encoded = encode()
+    // Each pass removes at least 5 chars, so the loop ends even when JSON escapes make the estimate low.
+    while (encoded.length > MAX_INDEX_CHARS && String(index[field] ?? '') !== '') {
+      const value = String(index[field])
+      index[field] = value.slice(0, Math.max(0, value.length - Math.ceil((encoded.length - MAX_INDEX_CHARS) * 0.75) - 4))
+      encoded = encode()
+    }
   }
   return encoded
 }
 
+/** Invalid base64, JSON or field types decode to empty fields: a bad index never breaks a listing. */
 export function decodeKeyIndex(encoded: string): KeyIndex {
-  const json = Buffer.from(encoded, 'base64url').toString('utf8')
-  const parsed = errore.try(() => JSON.parse(json) as KeyIndex)
-  return parsed instanceof Error ? {} : parsed
+  if (!/^[A-Za-z0-9_-]*$/.test(encoded)) return {}
+  const parsed = errore.try(() => JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')))
+  if (parsed instanceof Error || typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
+  const index: KeyIndex = {}
+  for (const [name, value] of Object.entries(parsed)) {
+    const field = INDEX_TEXT_FIELDS.find((f) => f === name)
+    if (field && typeof value === 'string' && value !== '') index[field] = value
+    if (name === 'm' && value === 1) index.m = 1
+  }
+  return index
 }
 
 // The Worker has only an email() handler: no fetch handler, no workers.dev URL, no secret.
@@ -95,7 +116,7 @@ export default {
   async email(message, env) {
     const domain = message.to.split('@').pop().toLowerCase()
     const stamp = String(MAX_STAMP_MS - Date.now()).padStart(13, '0') + '-' + crypto.randomUUID().slice(0, 8)
-    const index = encodeKeyIndex((name) => message.headers.get(name))
+    const index = encodeKeyIndex({ get: (name) => message.headers.get(name), envelope: { rt: message.to, mf: message.from } })
     const raw = await new Response(message.raw).arrayBuffer()
     await env.MAIL.put(domain + '/inbox/' + stamp + '.' + index, raw, {
       httpMetadata: { contentType: 'message/rfc822' },
@@ -642,20 +663,29 @@ export function stampPrefix({ domain, folder, stamp }: { domain: string; folder:
   return `${domain}/${folder}/${stamp}.`
 }
 
-/** Splits <domain>/<folder>/<stamp>.<index> into its stamp and encoded index. */
+export function isStamp(value: string): boolean {
+  return STAMP_PATTERN.test(value)
+}
+
+/** Splits <domain>/<folder>/<stamp>.<index> into its stamp and encoded index. Null for objects zele did not write. */
 export function parseObjectKey(key: string): { stamp: string; index: string } | null {
   const name = key.slice(key.lastIndexOf('/') + 1)
   const dot = name.indexOf('.')
   if (dot === -1) return null
-  return { stamp: name.slice(0, dot), index: name.slice(dot + 1) }
+  const stamp = name.slice(0, dot)
+  if (!isStamp(stamp)) return null
+  return { stamp, index: name.slice(dot + 1) }
 }
 
-/** Thread IDs look like IMAP ones, "<folder>:<stamp>". They change when a message moves. */
+/**
+ * Message IDs are "<folder>:<stamp>". The stamp is the permanent identity; the folder is where
+ * the message was when listed, so lookups try it first and then the other folders.
+ */
 export function parseThreadId(id: string): { folder: CloudflareFolder; stamp: string } | null {
   const parts = id.split(':')
   if (parts.length !== 2) return null
   const [folder = '', stamp = ''] = parts
-  if (!isCloudflareFolder(folder) || !/^\d{13}-[0-9a-f]{8}$/.test(stamp)) return null
+  if (!isCloudflareFolder(folder) || !isStamp(stamp)) return null
   return { folder, stamp }
 }
 

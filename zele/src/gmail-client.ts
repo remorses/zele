@@ -96,6 +96,8 @@ export interface ThreadListItem {
   from: Sender
   to: Sender[]
   cc: Sender[]
+  /** Custom-domain mail only: the SMTP RCPT TO address it was delivered to. */
+  deliveredTo?: string
   date: string
   labelIds: string[]
   unread: boolean

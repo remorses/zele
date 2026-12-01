@@ -2,17 +2,17 @@ import { expect, test } from 'vitest'
 import { WORKER_JS, decodeKeyIndex, encodeKeyIndex, mailProviderConflict, parseObjectKey, parseThreadId, rawHeaderGetter, stampTime } from './cloudflare-api.js'
 
 // The Worker and the CLI must write the same key index, or list output differs by folder.
-async function runWorker({ to, headers }: { to: string; headers: Record<string, string> }) {
+async function runWorker({ to, from = 'bounce@sender.example', headers }: { to: string; from?: string; headers: Record<string, string> }) {
   const worker = await import(`data:text/javascript,${encodeURIComponent(WORKER_JS)}`)
   const puts: Array<{ key: string; options: unknown }> = []
   await worker.default.email(
-    { to, headers: new Headers(headers), raw: new Response('Subject: x\r\n\r\nbody').body },
-    { ZELE_WORKER_VERSION: '2', MAIL: { put: async (key: string, _raw: ArrayBuffer, options: unknown) => puts.push({ key, options }) } },
+    { from, to, headers: new Headers(headers), raw: new Response('Subject: x\r\n\r\nbody').body },
+    { ZELE_WORKER_VERSION: '3', MAIL: { put: async (key: string, _raw: ArrayBuffer, options: unknown) => puts.push({ key, options }) } },
   )
   return puts
 }
 
-test('Worker key and CLI key index agree, and decode to the list fields', async () => {
+test('Worker key and CLI key index agree, and decode to the list and envelope fields', async () => {
   const headers = {
     from: '=?UTF-8?B?VG9tbcOy?= <tommy@example.com>',
     to: 'support@agents.example',
@@ -26,7 +26,7 @@ test('Worker key and CLI key index agree, and decode to the list fields', async 
   expect(put!.options).toMatchInlineSnapshot(`
     {
       "customMetadata": {
-        "v": "2",
+        "v": "3",
       },
       "httpMetadata": {
         "contentType": "message/rfc822",
@@ -37,6 +37,8 @@ test('Worker key and CLI key index agree, and decode to the list fields', async 
     {
       "f": "=?UTF-8?B?VG9tbcOy?= <tommy@example.com>",
       "m": 1,
+      "mf": "bounce@sender.example",
+      "rt": "Support@Agents.Example",
       "s": "Order #42 ready",
       "t": "support@agents.example",
     }
@@ -51,17 +53,52 @@ test('Worker key and CLI key index agree, and decode to the list fields', async 
     '',
     'body',
   ].join('\r\n')
-  expect(encodeKeyIndex(rawHeaderGetter(raw))).toBe(parsed.index)
+  expect(encodeKeyIndex({ get: rawHeaderGetter(raw), envelope: { rt: 'Support@Agents.Example', mf: 'bounce@sender.example' } })).toBe(parsed.index)
+})
+
+test('broken indexes and stray keys decode to nothing', () => {
+  const b64 = (text: string) => Buffer.from(text).toString('base64url')
+  expect([b64('null'), b64('[1]'), b64('5'), b64('{"f":3,"s":"ok","m":2}'), 'not base64!', b64('{')].map(decodeKeyIndex)).toMatchInlineSnapshot(`
+    [
+      {},
+      {},
+      {},
+      {
+        "s": "ok",
+      },
+      {},
+      {},
+    ]
+  `)
+  expect(['example.com/inbox/notes.txt', 'example.com/inbox/README', 'example.com/inbox/123.abc'].map(parseObjectKey)).toEqual([null, null, null])
 })
 
 test('long headers are cut so the key stays under the R2 limit', async () => {
-  const [put] = await runWorker({ to: 'a@example.com', headers: { subject: 'é'.repeat(500), to: Array.from({ length: 40 }, (_, i) => `user${i}@example.com`).join(', ') } })
+  const headers = { subject: 'é'.repeat(500), to: Array.from({ length: 40 }, (_, i) => `user${i}@example.com`).join(', '), from: '\u0001'.repeat(300) }
+  const [put] = await runWorker({ to: 'a@example.com', headers })
   const index = decodeKeyIndex(parseObjectKey(put!.key)!.index)
   expect(new TextEncoder().encode(put!.key).length).toBeLessThanOrEqual(1024)
   expect({ subjectChars: index.s?.length, toChars: index.t?.length }).toMatchInlineSnapshot(`
     {
       "subjectChars": 200,
-      "toChars": 181,
+      "toChars": 130,
+    }
+  `)
+
+  // Envelope addresses at the SMTP maximum are kept whole; header fields give way.
+  const rt = `${'r'.repeat(241)}@example.com`
+  const mf = `${'m'.repeat(241)}@example.org`
+  const [long] = await runWorker({ to: rt, from: mf, headers })
+  const longIndex = decodeKeyIndex(parseObjectKey(long!.key)!.index)
+  expect(new TextEncoder().encode(long!.key).length).toBeLessThanOrEqual(1024)
+  expect({ rt: longIndex.rt === rt, mf: longIndex.mf === mf, kept: Object.keys(longIndex) }).toMatchInlineSnapshot(`
+    {
+      "kept": [
+        "rt",
+        "mf",
+      ],
+      "mf": true,
+      "rt": true,
     }
   `)
 })
