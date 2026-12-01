@@ -243,7 +243,7 @@ export function registerDomainCommands(cli: ZeleCli) {
         const setup = setups.find((s) => s.domain === d)
         if (!setup) return {}
         out.hint(`Run setup again: zele domain setup ${d}`)
-        return { last_setup: setup.status === 'failed' ? `failed: ${setup.error}` : 'stopped before it finished (browser approval timed out or the process was killed)' }
+        return { last_setup: setup.status === 'failed' ? `failed: ${setup.error}` : 'not completed (still running in another terminal, or stopped before it finished)' }
       }
       const reports: Record<string, unknown>[] = []
       let healthy = setups.length === 0
@@ -252,15 +252,20 @@ export function registerDomainCommands(cli: ZeleCli) {
       }
       for (const account of accounts) {
         const tokens = await freshCloudflareTokens(account.email)
-        if (tokens instanceof Error) out.fail(tokens)
-        const cf = await createCloudflare({ accessToken: tokens.accessToken })
-        const status = await domainStatus({ cf, accountId: tokens.accountId, zoneId: tokens.zoneId, zoneName: tokens.zoneName ?? tokens.domain, domain: tokens.domain, address: account.email })
-        if (status instanceof Error) out.fail(status)
-        reports.push({ domain: tokens.domain, account: account.email, ...status, ...lastSetup(tokens.domain) })
+        const status = tokens instanceof Error
+          ? tokens
+          : await domainStatus({ cf: await createCloudflare({ accessToken: tokens.accessToken }), accountId: tokens.accountId, zoneId: tokens.zoneId, zoneName: tokens.zoneName ?? account.tokens.domain, domain: account.tokens.domain, address: account.email })
+        // Keep last_setup visible: a failed setup often leaves resources that the live lookup cannot read.
+        if (status instanceof Error) {
+          reports.push({ domain: account.tokens.domain, account: account.email, status_error: status.message, ...lastSetup(account.tokens.domain) })
+          healthy = false
+          continue
+        }
+        reports.push({ domain: account.tokens.domain, account: account.email, ...status, ...lastSetup(account.tokens.domain) })
         const broken = status.worker === 'missing' || status.receiving.startsWith('off')
         if (broken) healthy = false
         // Setup reruns keep the routing mode, but onboard Email Sending unless --receive-only.
-        const setup = `zele domain setup ${tokens.domain}`
+        const setup = `zele domain setup ${account.tokens.domain}`
         const receiveOnly = !broken && status.sending.startsWith('off')
         if (status.worker !== 'missing' && !status.worker.includes('up to date')) out.hint(`Update the Worker: ${setup}${receiveOnly ? ' --receive-only' : ''}`)
         if (broken) out.hint(`Repair: ${setup}`)

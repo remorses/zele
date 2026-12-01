@@ -264,7 +264,7 @@ test('domain status reports a failed or unfinished detached setup and exits 1', 
         "stopped": {
           "code": 1,
           "out": "domain: example.com
-      last_setup: stopped before it finished (browser approval timed out or the process was killed)
+      last_setup: not completed (still running in another terminal, or stopped before it finished)
       # Run setup again: zele domain setup example.com
       ",
         },
