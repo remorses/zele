@@ -207,7 +207,7 @@ Run **`zele domain setup <domain>` again** after a zele upgrade to update the Wo
 
 `zele domain remove <domain>` stops zele routing and removes the local account. Mail stays in R2 unless you pass `--delete-mail`. The shared Worker, bucket, DNS records, and Email Sending configuration stay.
 
-Supported commands include list, read, plain-text search, send, reply, forward, archive, trash, attachments, and watch. There is **no unread, star, spam, draft, label, or calendar support**. Read the [Cloudflare mail guide](./website/src/pages/docs/cloudflare-mail.mdx) for data flow, permissions, search limits, and removal details.
+Supported commands include list, read, search (`from:`, `to:`, `subject:`, `deliveredto:` and plain words), send, reply, forward, archive, trash, attachments, and watch. There is **no unread, star, spam, draft, label, or calendar support**. Read the [Cloudflare mail guide](./website/src/pages/docs/cloudflare-mail.mdx) for data flow, permissions, search limits, and removal details.
 
 ### Account management
 

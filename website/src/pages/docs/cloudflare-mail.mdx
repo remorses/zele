@@ -112,7 +112,7 @@ On a **second machine**, install the same or a newer zele and run setup with the
 
 ## Mail commands and limits
 
-**Core mail commands work** with `--account hello@example.com`: list, read, search, send, reply, forward, archive, trash, untrash, attachment list/get, and watch. `--from` can select any address on the domain. Replies use a matching address from the original message's To header when available, otherwise the default From address.
+**Core mail commands work** with `--account hello@example.com`: list, read, search, send, reply, forward, archive, trash, untrash, attachment list/get, and watch. `--from` can select any address on the domain. A reply goes out from the address the original message was **delivered to** (the SMTP envelope recipient Cloudflare reports), or from the address a Sent message was sent from. The To header is never used for this, because the sender controls it. Messages stored by an older Worker have no envelope fields; replies to them use the default From address.
 
 ```bash
 zele mail search invoice --account hello@example.com
@@ -120,15 +120,36 @@ zele mail list --account hello@example.com --folder sent --filter invoice
 zele mail watch --account hello@example.com --filter invoice --timeout 600
 ```
 
-**Search is a case-insensitive substring match**, not Gmail query syntax. It checks indexed subject, sender name/address, and To addresses. There is no body search or `from:`, `subject:`, unread, date, or Boolean operator support. `mail search` checks the inbox. Use `mail list --folder <folder> --filter <text>` for another folder. Each filtered request scans roughly 1,000 objects at most. A scan can end before the mailbox ends. Listings with results can include a continuation token for `--page`.
+**Search is a case-insensitive substring match** with a small Gmail-like syntax. All terms must match:
 
-**There are no unread flags, stars, spam folders, drafts, labels, Gmail filters, or calendars.** Each stored message is one list item, not an aggregated conversation. Available folders are `inbox`, `sent`, `archive`, and `trash`. Archive and trash download, upload, and delete an object, so IDs change after a move. Trash has no automatic expiry.
+| Term | Matches |
+| --- | --- |
+| `from:ann` | sender name or address |
+| `to:sales@example.com` | To, Cc, or the delivered address |
+| `deliveredto:sales@example.com` | only the delivered address (catch-all aliases) |
+| `subject:"order 42"` | subject |
+| `invoice` | any of the above |
 
-**Watch polls R2** every 15 seconds by default. It checks recent matches, not a durable event log, and can miss bursts beyond its recent-message window. Cloudflare API rate limits apply to mail reads, moves, setup, and watch. Increase `--interval` when needed. A send with an uncertain outcome must not be retried automatically. A failed Sent copy after acceptance is a warning, not permission to resend.
+There is no body search, date, unread, or Boolean operator support. Other operators count as plain text. `mail search` checks the inbox. Use `mail list --folder <folder> --filter <text>` for another folder.
+
+**Filters run in the CLI, not in R2.** R2 lists keys by prefix only, so each call reads 100 messages of the folder and zele filters their key index. A filtered request stops after about 1,000 messages and returns a `--page` token that resumes right after the last message checked, so no match is skipped. A rare match in a big folder can take several pages.
+
+**There are no unread flags, stars, spam folders, drafts, labels, Gmail filters, or calendars.** Each stored message is one list item, not an aggregated conversation. Available folders are `inbox`, `sent`, `archive`, and `trash`. Archive and trash download, upload, and delete an object. IDs look like `inbox:<stamp>`. The stamp never changes, so an ID from before a move still works: zele checks the folder in the ID first, then the other folders (up to three more list calls). Lists show the current folder. Trash has no automatic expiry.
+
+**Watch polls R2** every 15 seconds by default. Each poll lists the newest messages until it reaches ones it already saw, usually one call whatever the filter, and re-checks the last minute so a message stored a moment late is not missed. It is not a durable event log: mail moved out of the folder between polls is not reported. Cloudflare API rate limits apply to mail reads, moves, setup, and watch. Increase `--interval` when needed. A send with an uncertain outcome must not be retried automatically. A failed Sent copy after acceptance is a warning, not permission to resend.
 
 ### R2 storage format
 
-**One bucket and Worker serve all configured domains** in a Cloudflare account. Raw messages use keys like `<domain>/<folder>/<stamp>.<index>`. The timestamp counts down so listings put newest mail first. The base64url index holds shortened header fields for listing without downloading bodies. Encoding is not encryption; anyone with access to object names can decode those fields. Long headers can be truncated in listings and search, while the raw message remains intact.
+**One bucket and Worker serve all configured domains** in a Cloudflare account. Raw messages use keys like `<domain>/<folder>/<stamp>.<index>`. The timestamp counts down so listings put newest mail first. The base64url index is JSON with the fields lists and filters need, so listing never downloads bodies:
+
+| Field | Source | Notes |
+| --- | --- | --- |
+| `f`, `t`, `c`, `s`, `r` | From, To, Cc, Subject, In-Reply-To headers | sender-controlled, cut to fit |
+| `m` | Content-Type | 1 when the message may have attachments |
+| `rt` | SMTP RCPT TO (received mail) | the address on your domain that got the message |
+| `mf` | SMTP MAIL FROM | received: the sender's bounce address, not verified; Sent copies: your From address |
+
+R2 keys hold 1,024 bytes, so the index is at most 800 characters. Envelope addresses are never cut; long headers are cut in listings and search, while the raw message remains intact. The REST API cannot write custom metadata, which is why the index lives in the key and survives moves. Encoding is not encryption; anyone with access to object names can decode those fields.
 
 ## Stop receiving or remove mail
 
