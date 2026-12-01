@@ -70,6 +70,12 @@ async function markThreadSeen(out: Output, {
   }
 }
 
+/** Custom-domain replies arrive in the mailbox of the From address, which also selects it. */
+function watchAccount({ email, accountType, message }: { email: string; accountType: string; message: object }): string {
+  if (accountType !== 'cloudflare' || !('from' in message) || typeof message.from !== 'string') return email
+  return message.from
+}
+
 async function loadSeenMessageId(out: Output, {
   email,
   appId,
@@ -627,7 +633,7 @@ export function registerMailCommands(cli: ZeleCli) {
         })
         out.success(`Sent to ${result.to.join(', ')} in thread ${threadId}`)
         out.hint(REPLY_FOLLOW_UP_HINT)
-        out.hint(`Wait for the reply: ${replyWatchCommand({ account: email, to: result.to, subject: options.subject })}`)
+        out.hint(`Wait for the reply: ${replyWatchCommand({ account: watchAccount({ email, accountType, message: result.message }), to: result.to, subject: options.subject })}`)
         return
       }
 
@@ -654,7 +660,7 @@ export function registerMailCommands(cli: ZeleCli) {
       out.printYaml(result)
       out.success(`Sent to ${options.to}`)
       out.hint(REPLY_FOLLOW_UP_HINT)
-      out.hint(`Wait for the reply: ${replyWatchCommand({ account: email, to: to.map((r) => r.email), subject: options.subject })}`)
+      out.hint(`Wait for the reply: ${replyWatchCommand({ account: watchAccount({ email, accountType, message: result }), to: to.map((r) => r.email), subject: options.subject })}`)
     })
 
   // =========================================================================
@@ -802,7 +808,7 @@ export function registerMailCommands(cli: ZeleCli) {
       })
       out.success(`Reply sent to ${result.to.join(', ')}`)
       out.hint(REPLY_FOLLOW_UP_HINT)
-      out.hint(`Wait for the reply: ${replyWatchCommand({ account: accountEmail, to: result.to })}`)
+      out.hint(`Wait for the reply: ${replyWatchCommand({ account: watchAccount({ email: accountEmail, accountType, message: result.message }), to: result.to })}`)
     })
 
   // =========================================================================

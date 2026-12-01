@@ -1,15 +1,17 @@
 // CloudflareMailClient: mail on a custom domain set up with `zele domain setup` (see cloudflare-api.ts).
 //
-// The user's R2 bucket is the mailbox. Keys are <domain>/<folder>/<stamp>.<index>; stamps count
-// down, so one R2 list returns the newest mail first, and the index in each key holds the list fields:
+// The user's R2 bucket holds one mailbox per address: keys are <domain>/<mailbox>/<folder>/<stamp>.<index>.
+// Stamps count down, so one R2 list returns the newest mail first, and the index in each key holds the list fields:
 //
-//   mail list   ─► GET  r2/buckets/zele-domain-mail/objects?prefix=<domain>/inbox/&start_after=<key>
-//   mail read   ─► list <domain>/<folder>/<stamp>. to find the key, GET it, parse with postal-mime
-//   mail send   ─► POST email/sending/send_raw, then PUT <domain>/sent/<stamp>.<index>
-//   archive     ─► GET + PUT <domain>/archive/<stamp>.<index> + DELETE (R2 has no rename)
+//   mail list   ─► GET  r2/buckets/zele-domain-mail/objects?prefix=<domain>/<mailbox>/inbox/&start_after=<key>
+//   mail read   ─► list <domain>/<mailbox>/<folder>/<stamp>. to find the key, GET it, parse with postal-mime
+//   mail send   ─► POST email/sending/send_raw, then PUT <domain>/<mailbox>/sent/<stamp>.<index>
+//   archive     ─► GET + PUT <domain>/<mailbox>/archive/<stamp>.<index> + DELETE (R2 has no rename)
 //
-// R2 can only narrow a list by key prefix (the folder). Filters run here, on the key index of
-// each listed object, so a filtered list costs one call per LIST_BATCH scanned messages.
+// A client reads one selected address (one prefix) or the whole domain: one delimited list
+// finds the mailboxes, then each is listed and the results are merged by stamp.
+// R2 can only narrow a list by key prefix. Filters run here, on the key index of each listed
+// object, so a filtered list costs one call per LIST_BATCH scanned messages per mailbox.
 // There is no unread or star state: every stored message counts as read.
 
 import { randomUUID } from 'node:crypto'
@@ -29,6 +31,7 @@ import {
   ValidationError,
   abortableSleep,
   isTruthy,
+  mapConcurrent,
 } from './api-utils.js'
 import type { AccountId } from './auth.js'
 import {
@@ -42,7 +45,12 @@ import {
   cloudflareErrorCodes,
   cloudflareStatus,
   decodeKeyIndex,
-  encodeKeyIndex,
+  decodeMailbox,
+  encodeMailbox,
+  folderPrefix,
+  formatThreadId,
+  listMailboxes,
+  messageKey,
   newStamp,
   parseObjectKey,
   parseThreadId,
@@ -51,6 +59,7 @@ import {
   stampTime,
   type CloudflareFolder,
   type KeyIndex,
+  type MessageLocation,
 } from './cloudflare-api.js'
 import { buildOutgoingMime, checkThreadLatestSeen, replySubject, resolveReplyRecipients, threadAnchor, type SentInThread, type ThreadReplyEnvelope } from './email-utils.js'
 import { type ParsedMessage, type ThreadListItem, type ThreadListResult, type ThreadResult, type WatchEvent } from './gmail-client.js'
@@ -64,6 +73,8 @@ export interface CloudflareAccess {
 }
 
 export interface CloudflareSentMessage {
+  /** The From address. Replies arrive in its mailbox. */
+  from: string
   id: string
   threadId: string
   labelIds: string[]
@@ -80,8 +91,10 @@ type Fail = AuthError | CloudflareAuthError | CloudflareApiError | NotFoundError
 const MAX_PAGE_SIZE = 1000
 /** Page size of filtered lists and watch polls: one call checks this many messages. */
 const LIST_BATCH = 100
-/** A filtered list stops after scanning this many messages and returns a page token. */
+/** A filtered list stops after scanning this many messages per mailbox and returns a page token. */
 const MAX_SEARCH_SCANNED = 1000
+/** Mailboxes listed at the same time by a domain-wide list or watch. */
+const MAILBOX_CONCURRENCY = 4
 const DEFAULT_WATCH_INTERVAL_MS = 15_000
 /** Watch re-checks messages this much older than the newest one seen: a Worker can store mail a moment after a newer stamp. */
 const WATCH_OVERLAP_MS = 60_000
@@ -136,13 +149,18 @@ function labelsFor(folder: CloudflareFolder): string[] {
   return []
 }
 
+type ListedMessage = { key: string; location: MessageLocation; thread: ThreadListItem }
+
 export class CloudflareMailClient {
   private readonly account: AccountId
+  /** The selected address, or null for every mailbox on the domain. */
+  private readonly mailbox: string | null
   private readonly loadAccess: () => Promise<CloudflareAccess | CloudflareAuthError | ApiError>
   private warnedOutdated = false
 
-  constructor({ account, loadAccess }: { account: AccountId; loadAccess: () => Promise<CloudflareAccess | CloudflareAuthError | ApiError> }) {
+  constructor({ account, mailbox, loadAccess }: { account: AccountId; mailbox: string | null; loadAccess: () => Promise<CloudflareAccess | CloudflareAuthError | ApiError> }) {
     this.account = account
+    this.mailbox = mailbox?.toLowerCase() ?? null
     this.loadAccess = loadAccess
   }
 
@@ -150,21 +168,34 @@ export class CloudflareMailClient {
     return domainOf(this.account.email)
   }
 
+  /** The address new mail is sent and filed as: the selected one, else the account's default address. */
+  private get identity() {
+    return this.mailbox ?? this.account.email.toLowerCase()
+  }
+
+  private address(mailbox: string) {
+    return `${decodeMailbox(mailbox)}@${this.domain}`
+  }
+
   // ── R2 primitives ──
 
-  private folderPrefix(folder: CloudflareFolder) {
-    return `${this.domain}/${folder}/`
+  /** Encoded mailboxes this client lists: the selected one, or every mailbox that has mail. */
+  private async mailboxes(access: CloudflareAccess) {
+    if (this.mailbox === null) return listMailboxes({ cf: access.cf, accountId: access.accountId, domain: this.domain })
+    const mailbox = encodeMailbox(this.mailbox)
+    if (mailbox === null) return new ValidationError({ field: '--account', reason: `${this.mailbox} is not a valid mailbox address` })
+    return [mailbox]
   }
 
   /** One list call. Only start_after pagination: it resumes after any key, so page tokens can be stamps. */
-  private async listPage({ access, folder, startAfter, perPage }: { access: CloudflareAccess; folder: CloudflareFolder; startAfter?: string; perPage: number }) {
+  private async listPage({ access, prefix, startAfter, perPage }: { access: CloudflareAccess; prefix: string; startAfter?: string; perPage: number }) {
     const page = await cfCall({
       action: 'R2 list',
       domain: this.domain,
       run: () =>
         access.cf.r2.buckets.objects.list(BUCKET_NAME, {
           account_id: access.accountId,
-          prefix: this.folderPrefix(folder),
+          prefix,
           per_page: perPage,
           start_after: startAfter,
         }),
@@ -178,21 +209,22 @@ export class CloudflareMailClient {
   }
 
   /**
-   * Finds a message by its stamp. The folder in the ID is tried first (one list call);
-   * if the message moved since, the other folders are tried too (up to three more calls).
+   * Finds a message by its ID. The mailbox never changes; the folder in the ID is tried first
+   * (one list call), then the other folders of the same mailbox (up to three more calls).
    */
   private async locate({ access, messageId }: { access: CloudflareAccess; messageId: string }) {
     const id = parseThreadId(messageId)
-    if (!id) return new NotFoundError({ resource: `message ${messageId} (custom-domain IDs look like inbox:8204...-1a2b3c4d)` })
+    if (!id) return new NotFoundError({ resource: `message ${messageId} (custom-domain IDs look like hello:inbox:8204...-1a2b3c4d)` })
     for (const folder of [id.folder, ...CLOUDFLARE_FOLDERS.filter((f) => f !== id.folder)]) {
       const page = await cfCall({
         action: 'R2 list',
         domain: this.domain,
-        run: () => access.cf.r2.buckets.objects.list(BUCKET_NAME, { account_id: access.accountId, prefix: stampPrefix({ domain: this.domain, folder, stamp: id.stamp }), per_page: 1 }),
+        run: () => access.cf.r2.buckets.objects.list(BUCKET_NAME, { account_id: access.accountId, prefix: stampPrefix({ domain: this.domain, mailbox: id.mailbox, folder, stamp: id.stamp }), per_page: 1 }),
       })
       if (page instanceof Error) return page
       const key = page.result[0]?.key
-      if (key) return { key, folder, stamp: id.stamp }
+      const location = key ? parseObjectKey(key) : null
+      if (key && location) return { key, location }
     }
     return new NotFoundError({ resource: `message ${messageId}` })
   }
@@ -204,13 +236,13 @@ export class CloudflareMailClient {
       .catch((err: unknown) => cloudflareError({ action: 'R2 read', domain: this.domain, err }))
   }
 
-  private async putObject({ access, folder, stamp, index, raw }: { access: CloudflareAccess; folder: CloudflareFolder; stamp: string; index: string; raw: ArrayBuffer | Buffer }) {
+  private async putObject({ access, key, raw }: { access: CloudflareAccess; key: string; raw: ArrayBuffer | Buffer }) {
     const body = raw instanceof ArrayBuffer ? raw : new Uint8Array(raw)
     return cfCall({
       action: 'R2 write',
       domain: this.domain,
       run: () =>
-        access.cf.r2.buckets.objects.upload(`${stampPrefix({ domain: this.domain, folder, stamp })}${index}`, body, { account_id: access.accountId, bucket_name: BUCKET_NAME }, {
+        access.cf.r2.buckets.objects.upload(key, body, { account_id: access.accountId, bucket_name: BUCKET_NAME }, {
           headers: { 'content-type': 'message/rfc822' },
         }),
     })
@@ -230,23 +262,24 @@ export class CloudflareMailClient {
   }
 
   /** List items of one R2 page, newest first, with the full key of each. Objects zele did not write are skipped. */
-  private async toListItems({ objects, folder }: { objects: ObjectListResponse[]; folder: CloudflareFolder }) {
+  private async toListItems(objects: ObjectListResponse[]): Promise<ListedMessage[]> {
     const items = await Promise.all(
       objects.map(async (object) => {
         const key = object.key ?? ''
         const parsed = parseObjectKey(key)
         if (!parsed) return null
-        return { key, stamp: parsed.stamp, thread: await this.toListItem({ ...parsed, folder }) }
+        const { index, ...location } = parsed
+        return { key, location, thread: await this.toListItem({ location, index }) }
       }),
     )
     return items.filter(isTruthy)
   }
 
-  private async toListItem({ stamp, index, folder }: { stamp: string; index: string; folder: CloudflareFolder }): Promise<ThreadListItem> {
+  private async toListItem({ location, index }: { location: MessageLocation; index: string }): Promise<ThreadListItem> {
     const fields = decodeKeyIndex(index)
     const { headers, hasAttachments } = await parseKeyIndex(fields)
     return {
-      id: `${folder}:${stamp}`,
+      id: formatThreadId(location),
       historyId: null,
       snippet: headers.subject ?? '',
       subject: headers.subject || '(no subject)',
@@ -254,11 +287,11 @@ export class CloudflareMailClient {
       to: senders(headers.to),
       cc: senders(headers.cc),
       deliveredTo: fields.rt?.toLowerCase(),
-      date: stampTime(stamp).toISOString(),
-      labelIds: labelsFor(folder),
+      date: stampTime(location.stamp).toISOString(),
+      labelIds: labelsFor(location.folder),
       unread: false,
       starred: false,
-      sent: folder === 'sent',
+      sent: location.folder === 'sent',
       messageCount: 1,
       inReplyTo: headers.inReplyTo ?? null,
       hasAttachments,
@@ -270,9 +303,49 @@ export class CloudflareMailClient {
   // ── Read ──
 
   /**
-   * Lists newest first. Without a query, one call returns the page. With a query, each call
-   * reads LIST_BATCH keys and filters them here; the page token is the stamp of the last
-   * message checked, so the next page resumes right after it and never skips a match.
+   * Matches of one mailbox folder, newest first, after the stamp `after`. Stops at maxResults
+   * matches or MAX_SEARCH_SCANNED scanned messages. `position` is the last stamp checked, or
+   * null when the folder has nothing more: every match up to it is in `matches`.
+   */
+  private async scanMailbox({ access, mailbox, folder, terms, maxResults, after }: {
+    access: CloudflareAccess
+    mailbox: string
+    folder: CloudflareFolder
+    terms: QueryTerm[]
+    maxResults: number
+    after?: string
+  }) {
+    const prefix = folderPrefix({ domain: this.domain, mailbox, folder })
+    const matches: ListedMessage[] = []
+    let startAfter = after ? `${prefix}${after}.${AFTER_INDEX}` : undefined
+    let lastStamp: string | null = null
+    let scanned = 0
+    while (true) {
+      const perPage = terms.length > 0 ? LIST_BATCH : Math.min(maxResults - matches.length, MAX_PAGE_SIZE)
+      const page = await this.listPage({ access, prefix, startAfter, perPage })
+      if (page instanceof Error) return page
+      if (folder === 'inbox') this.warnIfWorkerOutdated(page.objects)
+      const items = await this.toListItems(page.objects)
+      for (const [i, item] of items.entries()) {
+        lastStamp = item.location.stamp
+        if (!matchesQuery(item.thread, terms)) continue
+        matches.push(item)
+        if (matches.length < maxResults) continue
+        const atEnd = i === items.length - 1 && !page.more
+        return { matches, position: atEnd ? null : lastStamp }
+      }
+      scanned += page.objects.length
+      if (!page.more) return { matches, position: null }
+      if (scanned >= MAX_SEARCH_SCANNED && lastStamp) return { matches, position: lastStamp }
+      startAfter = page.lastKey ?? undefined
+    }
+  }
+
+  /**
+   * Lists newest first. Each mailbox is scanned on its own (see scanMailbox) and the results
+   * are merged by stamp. A merged match is safe to return only up to the earliest position
+   * where a mailbox stopped, so the page token is the last returned stamp or that position.
+   * Stamps order all mailboxes the same way, so one token resumes every mailbox.
    */
   async listThreads({
     query,
@@ -291,31 +364,24 @@ export class CloudflareMailClient {
     if (pageToken && !isStamp(pageToken)) return new ValidationError({ field: '--page', reason: `${pageToken} is not a custom-domain page token` })
     const access = await this.loadAccess()
     if (access instanceof Error) return access
+    const mailboxes = await this.mailboxes(access)
+    if (mailboxes instanceof Error) return mailboxes
 
     const terms = parseQuery(query)
-    const threads: ThreadListItem[] = []
-    let startAfter = pageToken ? `${stampPrefix({ domain: this.domain, folder: box, stamp: pageToken })}${AFTER_INDEX}` : undefined
-    let lastStamp: string | null = null
-    let scanned = 0
-    while (true) {
-      const perPage = terms.length > 0 ? LIST_BATCH : Math.min(maxResults - threads.length, MAX_PAGE_SIZE)
-      const page = await this.listPage({ access, folder: box, startAfter, perPage })
-      if (page instanceof Error) return page
-      if (box === 'inbox') this.warnIfWorkerOutdated(page.objects)
-      const items = await this.toListItems({ objects: page.objects, folder: box })
-      for (const [i, item] of items.entries()) {
-        lastStamp = item.stamp
-        if (!matchesQuery(item.thread, terms)) continue
-        threads.push(item.thread)
-        if (threads.length < maxResults) continue
-        const atEnd = i === items.length - 1 && !page.more
-        return { threads, rawThreads: [], nextPageToken: atEnd ? null : item.stamp }
-      }
-      scanned += page.objects.length
-      if (!page.more) return { threads, rawThreads: [], nextPageToken: null }
-      if (scanned >= MAX_SEARCH_SCANNED) return { threads, rawThreads: [], nextPageToken: lastStamp }
-      startAfter = page.lastKey ?? undefined
-    }
+    const delivered = terms.filter((t) => t.field === 'deliveredto')
+    const wanted = mailboxes.filter((m) => delivered.every((t) => this.address(m).includes(t.value)))
+    const scans = await mapConcurrent(wanted, (mailbox) => this.scanMailbox({ access, mailbox, folder: box, terms, maxResults, after: pageToken }), MAILBOX_CONCURRENCY)
+    if (scans instanceof Error) return scans
+
+    const bound = scans.map((s) => s.position).filter(isTruthy).sort().at(0) ?? null
+    const merged = scans
+      .flatMap((s) => s.matches)
+      .filter((m) => bound === null || m.location.stamp <= bound)
+      .sort((a, b) => (a.location.stamp < b.location.stamp ? -1 : 1))
+    const page = merged.slice(0, maxResults)
+    const more = merged.length > maxResults || bound !== null
+    const nextPageToken = !more ? null : page.length === maxResults ? page.at(-1)!.location.stamp : bound
+    return { threads: page.map((m) => m.thread), rawThreads: [], nextPageToken }
   }
 
   async getThread({ threadId }: { threadId: string; skipCache?: boolean; headersOnly?: boolean }): Promise<ThreadResult | Fail> {
@@ -330,7 +396,7 @@ export class CloudflareMailClient {
     return loaded.message
   }
 
-  /** Downloads and parses one message. Also returns its key index for the envelope fields. */
+  /** Downloads and parses one message. Also returns its location and key index. */
   private async load({ messageId }: { messageId: string }) {
     const access = await this.loadAccess()
     if (access instanceof Error) return access
@@ -339,7 +405,7 @@ export class CloudflareMailClient {
     return this.loadKey({ access, messageId, ...found })
   }
 
-  private async loadKey({ access, messageId, key, folder, stamp }: { access: CloudflareAccess; messageId: string; key: string; folder: CloudflareFolder; stamp: string }) {
+  private async loadKey({ access, messageId, key, location }: { access: CloudflareAccess; messageId: string; key: string; location: MessageLocation }) {
     const raw = await this.getObject({ access, key })
     if (raw instanceof Error) return raw
     const parsed = await errore.tryAsync({
@@ -348,7 +414,7 @@ export class CloudflareMailClient {
           raw,
           meta: {
             messageId,
-            receivedAt: stampTime(stamp).toISOString(),
+            receivedAt: stampTime(location.stamp).toISOString(),
             fromEmail: '',
             fromName: '',
             subject: '',
@@ -362,8 +428,8 @@ export class CloudflareMailClient {
       catch: (err) => new ApiError({ reason: `Failed to parse message ${messageId}: ${String(err)}`, cause: err }),
     })
     if (parsed instanceof Error) return parsed
-    const message: ParsedMessage = { ...parsed, snippet: (parsed.textBody ?? '').slice(0, 200).replace(/\s+/g, ' ').trim(), labelIds: labelsFor(folder) }
-    return { message, index: decodeKeyIndex(parseObjectKey(key)?.index ?? '') }
+    const message: ParsedMessage = { ...parsed, snippet: (parsed.textBody ?? '').slice(0, 200).replace(/\s+/g, ' ').trim(), labelIds: labelsFor(location.folder) }
+    return { message, location, index: decodeKeyIndex(parseObjectKey(key)?.index ?? '') }
   }
 
   private async getRawBytes({ messageId }: { messageId: string }): Promise<ArrayBuffer | Fail> {
@@ -393,17 +459,18 @@ export class CloudflareMailClient {
     return attachment.content
   }
 
-  // ── Folders: a move is copy + delete. The stamp and key index stay, only the folder changes ──
+  // ── Folders: a move is copy + delete. Mailbox, stamp and key index stay, only the folder changes ──
 
   private async move({ threadId, to }: { threadId: string; to: CloudflareFolder }): Promise<void | Fail> {
     const access = await this.loadAccess()
     if (access instanceof Error) return access
     const found = await this.locate({ access, messageId: threadId })
     if (found instanceof Error) return found
-    if (found.folder === to) return
+    if (found.location.folder === to) return
     const raw = await this.getObject({ access, key: found.key })
     if (raw instanceof Error) return raw
-    const put = await this.putObject({ access, folder: to, stamp: found.stamp, index: parseObjectKey(found.key)?.index ?? '', raw })
+    const index = found.key.slice(stampPrefix({ domain: this.domain, ...found.location }).length)
+    const put = await this.putObject({ access, key: stampPrefix({ domain: this.domain, ...found.location, folder: to }) + index, raw })
     if (put instanceof Error) return put
     const deleted = await cfCall({
       action: 'R2 delete',
@@ -456,17 +523,18 @@ export class CloudflareMailClient {
   }
 
   async getProfile() {
-    return { emailAddress: this.account.email, messagesTotal: 0, threadsTotal: 0, historyId: '0' }
+    return { emailAddress: this.identity, messagesTotal: 0, threadsTotal: 0, historyId: '0' }
   }
 
   async getEmailAliases() {
-    return [{ email: this.account.email, primary: true }]
+    return [{ email: this.identity, primary: true }]
   }
 
   /**
-   * Polls the top of the folder. Each poll lists until it reaches a message older than the
-   * newest seen one minus WATCH_OVERLAP_MS (usually one call), then yields the unseen ones
-   * that match the query, oldest first. The query never changes how much is listed.
+   * Polls the top of each mailbox folder (the selected one, or every mailbox, found again on
+   * each poll so new aliases show up). Each poll lists until it reaches a message older than
+   * the newest seen one minus WATCH_OVERLAP_MS (usually one call per mailbox), then yields the
+   * unseen ones that match the query, oldest first. The query never changes how much is listed.
    */
   async *watchInbox({
     folder = 'inbox',
@@ -482,20 +550,21 @@ export class CloudflareMailClient {
     const box = folder.toLowerCase()
     if (!isCloudflareFolder(box)) throw new ValidationError({ field: '--folder', reason: `custom-domain folders are ${CLOUDFLARE_FOLDERS.join(', ')}` })
     const terms = parseQuery(query)
-    /** Stamps seen within the overlap window, with their time. newestMs stays null while the folder is empty. */
+    /** Message IDs seen within the overlap window, with their time. newestMs stays null while the folders are empty. */
     const seen = new Map<string, number>()
     const state: { newestMs: number | null } = { newestMs: null }
+    type Recent = ListedMessage & { ms: number }
 
-    /** Lists from the top until a message is older than cutoff. A null cutoff (seed) starts at the newest message. */
-    const scan = async ({ access, cutoff }: { access: CloudflareAccess; cutoff: number | null }) => {
-      const recent: Array<{ key: string; stamp: string; ms: number; thread: ThreadListItem }> = []
+    /** Lists one mailbox from the top until a message is older than cutoff. A null cutoff (seed) starts at its newest message. */
+    const scanTop = async ({ access, mailbox, cutoff }: { access: CloudflareAccess; mailbox: string; cutoff: number | null }) => {
+      const prefix = folderPrefix({ domain: this.domain, mailbox, folder: box })
+      const recent: Recent[] = []
       let startAfter: string | undefined
       while (true) {
-        const page = await this.listPage({ access, folder: box, startAfter, perPage: LIST_BATCH })
+        const page = await this.listPage({ access, prefix, startAfter, perPage: LIST_BATCH })
         if (page instanceof Error) return page
-        const items = await this.toListItems({ objects: page.objects, folder: box })
-        for (const item of items) {
-          const ms = stampTime(item.stamp).getTime()
+        for (const item of await this.toListItems(page.objects)) {
+          const ms = stampTime(item.location.stamp).getTime()
           if (ms < (cutoff ?? (recent[0]?.ms ?? ms) - WATCH_OVERLAP_MS)) return recent
           recent.push({ ...item, ms })
         }
@@ -503,13 +572,21 @@ export class CloudflareMailClient {
         startAfter = page.lastKey ?? undefined
       }
     }
-    const remember = (recent: Array<{ stamp: string; ms: number }>) => {
+    /** Recent messages of every watched mailbox, newest first. */
+    const scan = async ({ access, cutoff }: { access: CloudflareAccess; cutoff: number | null }) => {
+      const mailboxes = await this.mailboxes(access)
+      if (mailboxes instanceof Error) return mailboxes
+      const recent = await mapConcurrent(mailboxes, (mailbox) => scanTop({ access, mailbox, cutoff }), MAILBOX_CONCURRENCY)
+      if (recent instanceof Error) return recent
+      return recent.flat().sort((a, b) => (a.location.stamp < b.location.stamp ? -1 : 1))
+    }
+    const remember = (recent: Recent[]) => {
       for (const item of recent) {
-        seen.set(item.stamp, item.ms)
+        seen.set(item.thread.id, item.ms)
         state.newestMs = Math.max(state.newestMs ?? item.ms, item.ms)
       }
       const newestMs = state.newestMs
-      if (newestMs !== null) for (const [stamp, ms] of seen) if (ms < newestMs - WATCH_OVERLAP_MS) seen.delete(stamp)
+      if (newestMs !== null) for (const [id, ms] of seen) if (ms < newestMs - WATCH_OVERLAP_MS) seen.delete(id)
     }
 
     const access = await this.loadAccess()
@@ -521,7 +598,7 @@ export class CloudflareMailClient {
       await abortableSleep(intervalMs, signal)
       if (signal?.aborted) return
       const current = await this.loadAccess()
-      // A folder that was empty so far has only new messages.
+      // Folders that were empty so far have only new messages.
       const cutoff = state.newestMs === null ? -Infinity : state.newestMs - WATCH_OVERLAP_MS
       const recent = current instanceof Error ? current : await scan({ access: current, cutoff })
       if (recent instanceof AuthError || recent instanceof CloudflareAuthError) throw recent
@@ -529,12 +606,12 @@ export class CloudflareMailClient {
         console.error(`# Poll failed for ${this.account.email}, retrying: ${recent.message}`)
         continue
       }
-      const fresh = recent.filter((item) => !seen.has(item.stamp)).reverse()
+      const fresh = recent.filter((item) => !seen.has(item.thread.id)).reverse()
       remember(recent)
       for (const item of fresh) {
         if (!matchesQuery(item.thread, terms)) continue
         if (current instanceof Error) break
-        const loaded = await this.loadKey({ access: current, messageId: item.thread.id, key: item.key, folder: box, stamp: item.stamp })
+        const loaded = await this.loadKey({ access: current, messageId: item.thread.id, key: item.key, location: item.location })
         if (loaded instanceof AuthError || loaded instanceof CloudflareAuthError) throw loaded
         if (loaded instanceof Error) continue
         yield { account: this.account, type: 'new_message', message: loaded.message, threadId: item.thread.id }
@@ -544,6 +621,10 @@ export class CloudflareMailClient {
 
   // ── Send ──
 
+  /**
+   * Sends as `identity` (default: the selected address, else the account's default address)
+   * and files the Sent copy in its mailbox. fromEmail only changes the From header.
+   */
   async sendMessage({
     to,
     subject,
@@ -554,6 +635,7 @@ export class CloudflareMailClient {
     references,
     attachments,
     fromEmail,
+    identity = this.identity,
   }: {
     to: Recipient[]
     subject: string
@@ -564,11 +646,14 @@ export class CloudflareMailClient {
     references?: string
     attachments?: Attachment[]
     fromEmail?: string
+    identity?: string
   }): Promise<CloudflareSentMessage | ValidationError | SendUncertainError | Fail> {
-    const from = (fromEmail ?? this.account.email).toLowerCase()
+    const from = (fromEmail ?? identity).toLowerCase()
     if (domainOf(from) !== this.domain) {
       return new ValidationError({ field: '--from', reason: `${from} is not on ${this.domain}. This account can send from any address @${this.domain}.` })
     }
+    const mailbox = encodeMailbox(identity)
+    if (mailbox === null) return new ValidationError({ field: '--account', reason: `${identity} is not a valid mailbox address` })
     const access = await this.loadAccess()
     if (access instanceof Error) return access
 
@@ -591,12 +676,13 @@ export class CloudflareMailClient {
 
     // The send already happened: a failed Sent copy is a warning, never an error.
     const stamp = newStamp()
-    const index = encodeKeyIndex({ get: rawHeaderGetter(new TextDecoder().decode(mime.subarray(0, HEADER_SCAN_BYTES))), envelope: { mf: from } })
-    const copy = await this.putObject({ access, folder: 'sent', stamp, index, raw: mime })
+    const get = rawHeaderGetter(new TextDecoder().decode(mime.subarray(0, HEADER_SCAN_BYTES)))
+    const key = messageKey({ domain: this.domain, mailbox, folder: 'sent', stamp, get, envelope: { mf: from } })
+    const copy = await this.putObject({ access, key, raw: mime })
     if (copy instanceof Error) warnings.push(`Message ${messageId} was sent, but saving its copy in sent/ failed. Do not resend: ${copy.message}`)
     for (const warning of warnings) console.warn(warning)
 
-    return { id: messageId, threadId: `sent:${stamp}`, labelIds: ['SENT'], accepted, rejected, warnings }
+    return { from, id: messageId, threadId: formatThreadId({ mailbox, folder: 'sent', stamp }), labelIds: ['SENT'], accepted, rejected, warnings }
   }
 
   /** 4xx means Cloudflare refused before accepting. 5xx, timeouts and dropped connections are uncertain. */
@@ -641,10 +727,9 @@ export class CloudflareMailClient {
   }
 
   /**
-   * Recipients and our own address for a reply. Our address comes from the envelope stored in
-   * the key, never from headers: received mail uses the address it was delivered to (rt),
-   * Sent copies the address they were sent from (mf). Other addresses on the domain, like a
-   * colleague's, are normal recipients. Messages without these fields use the account address.
+   * Recipients and our own address for a reply. Our address is the message's mailbox, never a
+   * header: received mail is filed under its SMTP envelope recipient, Sent copies under the
+   * address that sent them. Other addresses on the domain, like a colleague's, are normal recipients.
    */
   private async resolveReply({
     threadId,
@@ -670,8 +755,10 @@ export class CloudflareMailClient {
       const unseen = checkThreadLatestSeen({ threadId, lastMessageId: last.id, seenMessageId })
       if (unseen) return unseen
     }
-    const mailbox = mailboxAddress({ index: loaded.index, domain: this.domain })
-    const selfAddresses = [this.account.email, ...(mailbox ? [mailbox] : [])]
+    const mailbox = this.address(loaded.location.mailbox)
+    // A Sent copy (no rt) has our own From in mf, maybe a --from alias. Received mail's mf is the sender's.
+    const sentFrom = !loaded.index.rt && loaded.index.mf && domainOf(loaded.index.mf) === this.domain ? [loaded.index.mf] : []
+    const selfAddresses = [this.account.email, mailbox, ...sentFrom]
     const resolution = resolveReplyRecipients({ messages, selfAddresses, threadId, replyAll, explicitTo: to, extraCc: cc, allowSelf })
     if (resolution instanceof Error) return resolution
     const { anchor } = resolution
@@ -724,7 +811,8 @@ export class CloudflareMailClient {
       inReplyTo: envelope.inReplyTo,
       references: envelope.references,
       attachments,
-      fromEmail: fromEmail ?? mailbox ?? undefined,
+      fromEmail,
+      identity: mailbox,
     })
     if (result instanceof Error) return result
     const sent: SentInThread<CloudflareSentMessage> = {
@@ -737,10 +825,11 @@ export class CloudflareMailClient {
     return sent
   }
 
+  /** Forwards as the message's mailbox, like a reply. */
   async forwardThread({ threadId, to, body, fromEmail }: { threadId: string; to: Array<{ email: string }>; body?: string; fromEmail?: string }) {
-    const thread = await this.getThread({ threadId })
-    if (thread instanceof Error) return thread
-    const last = threadAnchor(thread.parsed.messages)
+    const loaded = await this.load({ messageId: threadId })
+    if (loaded instanceof Error) return loaded
+    const last = threadAnchor([loaded.message])
     if (!last) return new EmptyThreadError({ threadId })
     const from = last.from.name && last.from.name !== last.from.email ? `${last.from.name} <${last.from.email}>` : last.from.email
     const fullBody = [
@@ -754,7 +843,7 @@ export class CloudflareMailClient {
       '',
       renderEmailBody(last.body, last.mimeType),
     ].join('\n')
-    return this.sendMessage({ to, subject: `Fwd: ${last.subject}`, body: fullBody, fromEmail })
+    return this.sendMessage({ to, subject: `Fwd: ${last.subject}`, body: fullBody, fromEmail, identity: this.address(loaded.location.mailbox) })
   }
 
   // ── Not available on custom-domain mailboxes ──
@@ -823,12 +912,6 @@ function toThreadResult(message: ParsedMessage): ThreadResult {
     },
     raw: {},
   }
-}
-
-/** Our address on a stored message: where received mail was delivered, or what a Sent copy was sent from. */
-function mailboxAddress({ index, domain }: { index: KeyIndex; domain: string }): string | null {
-  const address = (index.rt ?? index.mf)?.toLowerCase()
-  return address && domainOf(address) === domain ? address : null
 }
 
 const QUERY_FIELDS = ['from', 'to', 'subject', 'deliveredto'] as const

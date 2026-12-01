@@ -4,8 +4,11 @@
 //            ──Bearer─────► api.cloudflare.com (cloudflare SDK)
 //                             zones · email/sending · email/routing · r2 · workers/scripts
 //
-//   sender MTA ─► Email Routing ─► zele-domain-mail Worker ─► R2 <domain>/inbox/<stamp>.<index>
-//   zele mail send ─► email/sending/send_raw ─► recipient, copy ─► R2 <domain>/sent/<stamp>.<index>
+//   sender MTA ─► Email Routing ─► zele-domain-mail Worker ─► R2 <domain>/<mailbox>/inbox/<stamp>.<index>
+//   zele mail send ─► email/sending/send_raw ─► recipient, copy ─► R2 <domain>/<mailbox>/sent/<stamp>.<index>
+//
+// <mailbox> is the encoded local part of the SMTP RCPT TO (received) or of the selected
+// address (Sent copies), so listing one address reads only its own prefix.
 //
 // Setup is idempotent: it finds existing resources by fixed names plus an ownership
 // marker (the ZELE_WORKER_VERSION binding, the .zele object), so running it again on
@@ -37,7 +40,7 @@ export const BUCKET_NAME = 'zele-domain-mail'
 /** Written to the bucket on creation. A same-named bucket without it is not ours. */
 const BUCKET_MARKER_KEY = '.zele'
 /** Bump only when WORKER_JS changes. Setup redeploys older Workers and refuses to downgrade newer ones. */
-export const WORKER_VERSION = 3
+export const WORKER_VERSION = 4
 const WORKER_VERSION_BINDING = 'ZELE_WORKER_VERSION'
 const WORKER_COMPATIBILITY_DATE = '2026-11-01'
 
@@ -46,6 +49,33 @@ const MAX_STAMP_MS = 9_999_999_999_999
 const STAMP_DIGITS = 13
 /** 13 reversed-time digits, then 8 random hex digits. Assigned once; moves between folders keep it. */
 const STAMP_PATTERN = /^\d{13}-[0-9a-f]{8}$/
+/** Output of encodeMailbox: lowercase atext kept, every other byte as %XX. Never contains / or :. */
+const MAILBOX_PATTERN = /^(?:[a-z0-9._+-]|%[0-9A-F]{2})+$/
+
+/**
+ * Path segment of a mailbox: the lowercased local part of an address, with every byte
+ * outside [a-z0-9._+-] written as %XX, so any local part is one safe key segment.
+ * Null when there is no local part or it encodes to more than 192 chars (RFC 5321 allows 64 octets).
+ * Self-contained: WORKER_JS embeds its source.
+ */
+export function encodeMailbox(address: string): string | null {
+  const MAX_MAILBOX_CHARS = 192
+  const at = address.lastIndexOf('@')
+  if (at <= 0) return null
+  let encoded = ''
+  for (const byte of new TextEncoder().encode(address.slice(0, at).toLowerCase())) {
+    const char = String.fromCharCode(byte)
+    encoded += /[a-z0-9._+-]/.test(char) ? char : '%' + byte.toString(16).toUpperCase().padStart(2, '0')
+  }
+  return encoded.length <= MAX_MAILBOX_CHARS ? encoded : null
+}
+
+/** Local part of an encoded mailbox. Null for segments encodeMailbox never writes. */
+export function decodeMailbox(encoded: string): string | null {
+  if (!MAILBOX_PATTERN.test(encoded)) return null
+  const local = errore.try(() => decodeURIComponent(encoded))
+  return local instanceof Error ? null : local
+}
 
 /**
  * List fields of a message, kept in its R2 key: <domain>/<folder>/<stamp>.<index>.
@@ -53,21 +83,21 @@ const STAMP_PATTERN = /^\d{13}-[0-9a-f]{8}$/
  * the Worker and the CLI can write, and that survives moves between folders.
  * Header values (f, t, c, s, r) are raw and untrusted (RFC 2047 words stay encoded).
  * Envelope values come from Cloudflare or from zele itself, never from headers:
- * rt is the SMTP RCPT TO of received mail (the address on our domain that got it),
- * mf the SMTP MAIL FROM (received: the sender's bounce address, unauthenticated;
- * Sent copies: our From address). Received mail always has rt, Sent copies never do.
+ * rt is the SMTP RCPT TO of received mail (the address on our domain that got it; the
+ * key's mailbox segment is derived from it), mf the SMTP MAIL FROM (received: the sender's
+ * bounce address, unauthenticated; Sent copies: our From address). Sent copies never have rt.
  */
 export type KeyIndex = { f?: string; t?: string; c?: string; s?: string; r?: string; m?: 1; rt?: string; mf?: string }
 export type KeyEnvelope = { rt?: string; mf?: string }
 const INDEX_TEXT_FIELDS = ['f', 't', 'c', 's', 'r', 'rt', 'mf'] as const
 
 /**
- * Builds the key index from header lookups and envelope addresses. Self-contained: WORKER_JS embeds its source.
- * R2 keys hold 1024 bytes, so header fields are cut until the base64url text fits. Envelope
- * addresses (at most 254 chars each) are never cut, so they always fit.
+ * Builds the key index from header lookups and envelope addresses, at most maxChars long.
+ * Header fields are cut until the base64url text fits. Envelope addresses are never cut,
+ * only dropped (mf first) when even the header-free index does not fit.
+ * Self-contained: WORKER_JS embeds its source.
  */
-export function encodeKeyIndex({ get, envelope }: { get: (name: string) => string | null | undefined; envelope: KeyEnvelope }): string {
-  const MAX_INDEX_CHARS = 800
+export function encodeKeyIndex({ get, envelope, maxChars }: { get: (name: string) => string | null | undefined; envelope: KeyEnvelope; maxChars: number }): string {
   const MAX_FIELD_CHARS = 200
   const MAX_ADDRESS_CHARS = 254
   const clean = (name: string) => (get(name) ?? '').replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, MAX_FIELD_CHARS)
@@ -83,13 +113,37 @@ export function encodeKeyIndex({ get, envelope }: { get: (name: string) => strin
   let encoded = encode()
   for (const field of ['c', 't', 's', 'r', 'f']) {
     // Each pass removes at least 5 chars, so the loop ends even when JSON escapes make the estimate low.
-    while (encoded.length > MAX_INDEX_CHARS && String(index[field] ?? '') !== '') {
+    while (encoded.length > maxChars && String(index[field] ?? '') !== '') {
       const value = String(index[field])
-      index[field] = value.slice(0, Math.max(0, value.length - Math.ceil((encoded.length - MAX_INDEX_CHARS) * 0.75) - 4))
+      index[field] = value.slice(0, Math.max(0, value.length - Math.ceil((encoded.length - maxChars) * 0.75) - 4))
       encoded = encode()
     }
   }
+  for (const field of ['mf', 'rt']) {
+    if (encoded.length <= maxChars) break
+    index[field] = ''
+    encoded = encode()
+  }
   return encoded
+}
+
+/**
+ * Full R2 key <domain>/<mailbox>/<folder>/<stamp>.<index>. The index budget assumes the
+ * longest folder name, so moving the key to any folder keeps it under R2's 1024 bytes.
+ * Self-contained: WORKER_JS embeds its source.
+ */
+export function messageKey({ domain, mailbox, folder, stamp, get, envelope }: {
+  domain: string
+  mailbox: string
+  folder: string
+  stamp: string
+  get: (name: string) => string | null | undefined
+  envelope: KeyEnvelope
+}): string {
+  const MAX_KEY_BYTES = 1024
+  const longest = domain + '/' + mailbox + '/archive/' + stamp + '.'
+  const maxChars = MAX_KEY_BYTES - new TextEncoder().encode(longest).length
+  return domain + '/' + mailbox + '/' + folder + '/' + stamp + '.' + encodeKeyIndex({ get, envelope, maxChars })
 }
 
 /** Invalid base64, JSON or field types decode to empty fields: a bad index never breaks a listing. */
@@ -107,18 +161,26 @@ export function decodeKeyIndex(encoded: string): KeyIndex {
 }
 
 // The Worker has only an email() handler: no fetch handler, no workers.dev URL, no secret.
-// It reuses encodeKeyIndex's source, so the Worker and the CLI write the same keys.
+// It reuses the key functions' source, so the Worker and the CLI write the same keys.
 export const WORKER_JS = `// zele-domain-mail: stores every routed email in R2. Managed by zele, see: zele domain status
 const MAX_STAMP_MS = 9999999999999
+${encodeMailbox.toString()}
 ${encodeKeyIndex.toString()}
+${messageKey.toString()}
 
 export default {
   async email(message, env) {
-    const domain = message.to.split('@').pop().toLowerCase()
+    const domain = message.to.slice(message.to.lastIndexOf('@') + 1).toLowerCase()
+    const mailbox = encodeMailbox(message.to)
+    if (mailbox === null) {
+      message.setReject('Mailbox name too long')
+      return
+    }
     const stamp = String(MAX_STAMP_MS - Date.now()).padStart(13, '0') + '-' + crypto.randomUUID().slice(0, 8)
-    const index = encodeKeyIndex({ get: (name) => message.headers.get(name), envelope: { rt: message.to, mf: message.from } })
+    const get = (name) => message.headers.get(name)
+    const key = messageKey({ domain, mailbox, folder: 'inbox', stamp, get, envelope: { rt: message.to, mf: message.from } })
     const raw = await new Response(message.raw).arrayBuffer()
-    await env.MAIL.put(domain + '/inbox/' + stamp + '.' + index, raw, {
+    await env.MAIL.put(key, raw, {
       httpMetadata: { contentType: 'message/rfc822' },
       customMetadata: { v: env.ZELE_WORKER_VERSION },
     })
@@ -539,6 +601,8 @@ export interface DomainStatus {
   worker: string
   sending: string
   receiving: string
+  /** Addresses that have stored mail, each a separate mailbox. */
+  mailboxes: string[]
 }
 
 /** Read-only health check, used by `zele domain status`. */
@@ -550,14 +614,16 @@ export async function domainStatus({ cf, accountId, zoneId, zoneName, domain, ad
   domain: string
   address: string
 }) {
-  const [version, sending, routing, catchAll, rules] = await Promise.all([
+  const [version, sending, routing, catchAll, rules, mailboxes] = await Promise.all([
     deployedWorkerVersion({ cf, accountId, domain }),
     cfCall({ action: 'Email Sending lookup', domain, run: () => cf.emailSending.subdomains.list({ zone_id: zoneId }) }),
     cfCall({ action: 'Email Routing lookup', domain, run: () => cf.emailRouting.get({ zone_id: zoneId }) }),
     cfCall({ action: 'Email Routing catch-all lookup', domain, run: () => cf.emailRouting.rules.catchAlls.get({ zone_id: zoneId }) }),
     cfCall({ action: 'Email Routing rules lookup', domain, run: () => cf.emailRouting.rules.list({ zone_id: zoneId, per_page: 50 }) }),
+    listMailboxes({ cf, accountId, domain }),
   ])
   if (version instanceof Error) return version
+  if (mailboxes instanceof Error) return mailboxes
   if (sending instanceof Error) return sending
   if (routing instanceof Error) return routing
   if (catchAll instanceof Error) return catchAll
@@ -584,6 +650,7 @@ export async function domainStatus({ cf, accountId, zoneId, zoneName, domain, ad
     worker,
     sending: !subdomain ? 'off (domain not onboarded)' : subdomain.enabled ? 'ready' : 'pending DNS',
     receiving,
+    mailboxes: mailboxes.map((m) => `${decodeMailbox(m)}@${domain}`),
   }
   return status
 }
@@ -658,35 +725,72 @@ export function stampTime(stamp: string): Date {
   return new Date(MAX_STAMP_MS - Number(stamp.slice(0, STAMP_DIGITS)))
 }
 
-/** Key prefix of one message. The full key adds ".<index>". */
-export function stampPrefix({ domain, folder, stamp }: { domain: string; folder: CloudflareFolder; stamp: string }): string {
-  return `${domain}/${folder}/${stamp}.`
+/** Prefix of one mailbox folder: <domain>/<mailbox>/<folder>/. */
+export function folderPrefix({ domain, mailbox, folder }: { domain: string; mailbox: string; folder: CloudflareFolder }): string {
+  return `${domain}/${mailbox}/${folder}/`
+}
+
+/** Key prefix of one message. The full key adds "<index>". */
+export function stampPrefix({ domain, mailbox, folder, stamp }: { domain: string; mailbox: string; folder: CloudflareFolder; stamp: string }): string {
+  return `${folderPrefix({ domain, mailbox, folder })}${stamp}.`
 }
 
 export function isStamp(value: string): boolean {
   return STAMP_PATTERN.test(value)
 }
 
-/** Splits <domain>/<folder>/<stamp>.<index> into its stamp and encoded index. Null for objects zele did not write. */
-export function parseObjectKey(key: string): { stamp: string; index: string } | null {
-  const name = key.slice(key.lastIndexOf('/') + 1)
+export type MessageLocation = { mailbox: string; folder: CloudflareFolder; stamp: string }
+
+/** Splits <domain>/<mailbox>/<folder>/<stamp>.<index>. Null for objects zele did not write. */
+export function parseObjectKey(key: string): (MessageLocation & { index: string }) | null {
+  const [, mailbox = '', folder = '', name = '', ...rest] = key.split('/')
+  if (rest.length > 0 || decodeMailbox(mailbox) === null || !isCloudflareFolder(folder)) return null
   const dot = name.indexOf('.')
   if (dot === -1) return null
   const stamp = name.slice(0, dot)
   if (!isStamp(stamp)) return null
-  return { stamp, index: name.slice(dot + 1) }
+  return { mailbox, folder, stamp, index: name.slice(dot + 1) }
 }
 
 /**
- * Message IDs are "<folder>:<stamp>". The stamp is the permanent identity; the folder is where
- * the message was when listed, so lookups try it first and then the other folders.
+ * Message IDs are "<mailbox>:<folder>:<stamp>". Mailbox and stamp never change; the folder is
+ * where the message was when listed, so lookups try it first and then the other folders.
  */
-export function parseThreadId(id: string): { folder: CloudflareFolder; stamp: string } | null {
+export function formatThreadId({ mailbox, folder, stamp }: MessageLocation): string {
+  return `${mailbox}:${folder}:${stamp}`
+}
+
+export function parseThreadId(id: string): MessageLocation | null {
   const parts = id.split(':')
-  if (parts.length !== 2) return null
-  const [folder = '', stamp = ''] = parts
-  if (!isCloudflareFolder(folder) || !isStamp(stamp)) return null
-  return { folder, stamp }
+  if (parts.length !== 3) return null
+  const [mailbox = '', folder = '', stamp = ''] = parts
+  if (decodeMailbox(mailbox) === null || !isCloudflareFolder(folder) || !isStamp(stamp)) return null
+  return { mailbox, folder, stamp }
+}
+
+/**
+ * Encoded mailboxes of the domain that hold any mail: one delimited list call per 1000.
+ * R2 returns them in key order.
+ */
+export async function listMailboxes({ cf, accountId, domain }: { cf: Cloudflare; accountId: string; domain: string }) {
+  const mailboxes: string[] = []
+  let cursor: string | undefined
+  while (true) {
+    const page = await cfCall({
+      action: 'R2 list',
+      domain,
+      run: () => cf.r2.buckets.objects.list(BUCKET_NAME, { account_id: accountId, prefix: `${domain}/`, delimiter: '/', per_page: 1000, cursor }),
+    })
+    if (page instanceof Error) return page
+    // delimited and is_truncated are in the REST response but not in the SDK type.
+    const info = page.result_info as { cursor?: string; is_truncated?: boolean; delimited?: string[] } | undefined
+    for (const prefix of info?.delimited ?? []) {
+      const mailbox = prefix.slice(domain.length + 1, -1)
+      if (decodeMailbox(mailbox) !== null) mailboxes.push(mailbox)
+    }
+    if (!info?.is_truncated || !info.cursor) return mailboxes
+    cursor = info.cursor
+  }
 }
 
 export function isCloudflareFolder(value: string): value is CloudflareFolder {

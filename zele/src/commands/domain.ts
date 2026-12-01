@@ -185,7 +185,7 @@ export function registerDomainCommands(cli: ZeleCli) {
         out.hint(domain ? `${domain} is not set up on this machine. Run: zele domain setup ${domain}` : 'No custom domains. Run: zele domain setup <domain>')
         out.exit(1)
       }
-      const reports: Array<{ domain: string; account: string; worker: string; sending: string; receiving: string }> = []
+      const reports: Array<{ domain: string; account: string; worker: string; sending: string; receiving: string; mailboxes: string[] }> = []
       for (const account of accounts) {
         const tokens = await freshCloudflareTokens(account.email)
         if (tokens instanceof Error) out.fail(tokens)

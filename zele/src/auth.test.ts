@@ -4,7 +4,7 @@
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { createGoogleAuth, pickThreadClient, type AccountType } from './auth.js'
+import { createGoogleAuth, pickThreadClient, selectAccounts, type AccountId, type AccountType } from './auth.js'
 import { ApiError, AuthError } from './api-utils.js'
 
 const THREAD_A = '1a1f5b5220d25d49'
@@ -21,6 +21,51 @@ function fakeClient(email: string, threadIds: string[], { accountType = 'google'
   })
   return { email, accountType, client: { getThread } }
 }
+
+test('--account picks one custom-domain mailbox, the bare domain picks all, and exact accounts win', () => {
+  const accounts: AccountId[] = [
+    { email: 'hello@example.com', appId: 'cloudflare', accountType: 'cloudflare', capabilities: ['mail'] },
+    { email: 'tommy@example.com', appId: 'gmail-app', accountType: 'google', capabilities: ['gmail'] },
+  ]
+  const pick = (...selectors: string[]) => selectAccounts({ accounts, selectors }).map((s) => `${s.account.accountType}:${s.mailbox ?? '*'}`)
+  expect({
+    none: pick(),
+    domain: pick('example.com'),
+    account: pick('hello@example.com'),
+    accountId: pick('hello@example.com#cloudflare'),
+    aliases: pick('Alice@example.com', 'bob@example.com'),
+    domainWins: pick('alice@example.com', 'example.com'),
+    exactGoogle: pick('tommy@example.com'),
+    otherDomain: pick('alice@sub.example.com', '@example.com'),
+  }).toMatchInlineSnapshot(`
+    {
+      "account": [
+        "cloudflare:hello@example.com",
+      ],
+      "accountId": [
+        "cloudflare:hello@example.com",
+      ],
+      "aliases": [
+        "cloudflare:alice@example.com",
+        "cloudflare:bob@example.com",
+      ],
+      "domain": [
+        "cloudflare:*",
+      ],
+      "domainWins": [
+        "cloudflare:*",
+      ],
+      "exactGoogle": [
+        "google:*",
+      ],
+      "none": [
+        "cloudflare:*",
+        "google:*",
+      ],
+      "otherDomain": [],
+    }
+  `)
+})
 
 describe('pickThreadClient', () => {
   test('single account is used without a lookup', async () => {

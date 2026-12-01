@@ -1,15 +1,16 @@
 import { expect, test } from 'vitest'
-import { WORKER_JS, decodeKeyIndex, encodeKeyIndex, mailProviderConflict, parseObjectKey, parseThreadId, rawHeaderGetter, stampTime } from './cloudflare-api.js'
+import { WORKER_JS, decodeKeyIndex, decodeMailbox, encodeMailbox, mailProviderConflict, messageKey, parseObjectKey, parseThreadId, rawHeaderGetter, stampTime } from './cloudflare-api.js'
 
 // The Worker and the CLI must write the same key index, or list output differs by folder.
 async function runWorker({ to, from = 'bounce@sender.example', headers }: { to: string; from?: string; headers: Record<string, string> }) {
   const worker = await import(`data:text/javascript,${encodeURIComponent(WORKER_JS)}`)
   const puts: Array<{ key: string; options: unknown }> = []
+  const rejects: string[] = []
   await worker.default.email(
-    { from, to, headers: new Headers(headers), raw: new Response('Subject: x\r\n\r\nbody').body },
-    { ZELE_WORKER_VERSION: '3', MAIL: { put: async (key: string, _raw: ArrayBuffer, options: unknown) => puts.push({ key, options }) } },
+    { from, to, headers: new Headers(headers), raw: new Response('Subject: x\r\n\r\nbody').body, setReject: (reason: string) => rejects.push(reason) },
+    { ZELE_WORKER_VERSION: '4', MAIL: { put: async (key: string, _raw: ArrayBuffer, options: unknown) => puts.push({ key, options }) } },
   )
-  return puts
+  return Object.assign(puts, { rejects })
 }
 
 test('Worker key and CLI key index agree, and decode to the list and envelope fields', async () => {
@@ -21,12 +22,13 @@ test('Worker key and CLI key index agree, and decode to the list and envelope fi
   }
   const [put] = await runWorker({ to: 'Support@Agents.Example', headers })
   const parsed = parseObjectKey(put!.key)!
-  expect(put!.key.startsWith('agents.example/inbox/')).toBe(true)
+  expect(put!.key.startsWith('agents.example/support/inbox/')).toBe(true)
+  expect({ mailbox: parsed.mailbox, folder: parsed.folder }).toEqual({ mailbox: 'support', folder: 'inbox' })
   expect(Math.abs(stampTime(parsed.stamp).getTime() - Date.now())).toBeLessThan(5_000)
   expect(put!.options).toMatchInlineSnapshot(`
     {
       "customMetadata": {
-        "v": "3",
+        "v": "4",
       },
       "httpMetadata": {
         "contentType": "message/rfc822",
@@ -53,7 +55,41 @@ test('Worker key and CLI key index agree, and decode to the list and envelope fi
     '',
     'body',
   ].join('\r\n')
-  expect(encodeKeyIndex({ get: rawHeaderGetter(raw), envelope: { rt: 'Support@Agents.Example', mf: 'bounce@sender.example' } })).toBe(parsed.index)
+  const cliKey = messageKey({ domain: 'agents.example', mailbox: 'support', folder: 'inbox', stamp: parsed.stamp, get: rawHeaderGetter(raw), envelope: { rt: 'Support@Agents.Example', mf: 'bounce@sender.example' } })
+  expect(cliKey).toBe(put!.key)
+})
+
+test('mailbox segments: any local part becomes one safe, reversible key segment', async () => {
+  const locals = ['Alice', 'a.b+tag', 'a/b', 'x:y', '100%', '..', '"quoted name"', 'josé']
+  const encoded = locals.map((local) => encodeMailbox(`${local}@example.com`))
+  expect(encoded).toMatchInlineSnapshot(`
+    [
+      "alice",
+      "a.b+tag",
+      "a%2Fb",
+      "x%3Ay",
+      "100%25",
+      "..",
+      "%22quoted%20name%22",
+      "jos%C3%A9",
+    ]
+  `)
+  expect(encoded.map((e) => decodeMailbox(e!))).toEqual(locals.map((l) => l.toLowerCase()))
+  // Never parsed as path or ID separators, never empty, never longer than the key budget allows.
+  expect(encoded.every((e) => !/[/:]/.test(e!))).toBe(true)
+  expect([encodeMailbox('@example.com'), encodeMailbox('nodomain'), encodeMailbox(`${'/'.repeat(65)}@example.com`)]).toEqual([null, null, null])
+  expect(['a/b', 'A', '', '%2f', '%zz'].map(decodeMailbox)).toEqual([null, null, null, null, null])
+
+  // The Worker bounces what it cannot store instead of dropping it.
+  const rejected = await runWorker({ to: `${'%'.repeat(80)}@example.com`, headers: {} })
+  expect({ stored: rejected.length, rejects: rejected.rejects }).toMatchInlineSnapshot(`
+    {
+      "rejects": [
+        "Mailbox name too long",
+      ],
+      "stored": 0,
+    }
+  `)
 })
 
 test('broken indexes and stray keys decode to nothing', () => {
@@ -70,7 +106,16 @@ test('broken indexes and stray keys decode to nothing', () => {
       {},
     ]
   `)
-  expect(['example.com/inbox/notes.txt', 'example.com/inbox/README', 'example.com/inbox/123.abc'].map(parseObjectKey)).toEqual([null, null, null])
+  const stamp = '8203871234618-491ced87'
+  expect([
+    'example.com/hello/inbox/notes.txt',
+    'example.com/hello/inbox/README',
+    'example.com/hello/inbox/123.abc',
+    `example.com/inbox/${stamp}.e30`,
+    `example.com/Hello/inbox/${stamp}.e30`,
+    `example.com/hello/drafts/${stamp}.e30`,
+    `example.com/hello/inbox/x/${stamp}.e30`,
+  ].map(parseObjectKey)).toEqual([null, null, null, null, null, null, null])
 })
 
 test('long headers are cut so the key stays under the R2 limit', async () => {
@@ -81,12 +126,12 @@ test('long headers are cut so the key stays under the R2 limit', async () => {
   expect({ subjectChars: index.s?.length, toChars: index.t?.length }).toMatchInlineSnapshot(`
     {
       "subjectChars": 200,
-      "toChars": 130,
+      "toChars": 200,
     }
   `)
 
   // Envelope addresses at the SMTP maximum are kept whole; header fields give way.
-  const rt = `${'r'.repeat(241)}@example.com`
+  const rt = `${'r'.repeat(64)}@example.com`
   const mf = `${'m'.repeat(241)}@example.org`
   const [long] = await runWorker({ to: rt, from: mf, headers })
   const longIndex = decodeKeyIndex(parseObjectKey(long!.key)!.index)
@@ -96,22 +141,45 @@ test('long headers are cut so the key stays under the R2 limit', async () => {
       "kept": [
         "rt",
         "mf",
+        "s",
       ],
       "mf": true,
       "rt": true,
     }
   `)
+
+  // Longest domain and mailbox: the key still fits after a move to the longest folder name.
+  const domain = `${'d'.repeat(60)}.${'e'.repeat(60)}.${'f'.repeat(60)}.${'g'.repeat(60)}.example`
+  const [worst] = await runWorker({ to: `${'%'.repeat(64)}@${domain}`, from: mf, headers })
+  const archived = worst!.key.replace('/inbox/', '/archive/')
+  expect({
+    bytes: new TextEncoder().encode(archived).length <= 1024,
+    kept: Object.keys(decodeKeyIndex(parseObjectKey(archived)!.index)),
+  }).toMatchInlineSnapshot(`
+    {
+      "bytes": true,
+      "kept": [
+        "mf",
+      ],
+    }
+  `)
 })
 
-test('thread IDs', () => {
-  expect(parseThreadId('inbox:8203871234618-491ced87')).toMatchInlineSnapshot(`
+test('thread IDs carry the mailbox', () => {
+  expect(parseThreadId('a%2Fb:inbox:8203871234618-491ced87')).toMatchInlineSnapshot(`
     {
       "folder": "inbox",
+      "mailbox": "a%2Fb",
       "stamp": "8203871234618-491ced87",
     }
   `)
-  expect(parseThreadId('drafts:8203871234618-491ced87')).toBe(null)
-  expect(parseThreadId('INBOX:123')).toBe(null)
+  expect([
+    'inbox:8203871234618-491ced87',
+    'hello:drafts:8203871234618-491ced87',
+    'Hello:inbox:8203871234618-491ced87',
+    'hello:INBOX:123',
+    'a:b:inbox:8203871234618-491ced87',
+  ].map(parseThreadId)).toEqual([null, null, null, null, null])
 })
 
 // Email Routing replaces the MX records of the host it is enabled on, so setup must stop first.

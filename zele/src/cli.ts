@@ -40,7 +40,7 @@ const MCP_EXCLUDED_COMMANDS = /^(login|logout|completions|mail watch|domain setu
 
 const cli: ZeleCli = goke('zele').option(
   '--account [account]',
-  z.array(z.string()).optional().describe('Filter by email or account ID from `zele whoami` (repeatable)'),
+  z.array(z.string()).optional().describe('Filter by email or account ID from `zele whoami` (repeatable). Custom domains: any address selects its mailbox, the bare domain selects all'),
 )
 
 // ---------------------------------------------------------------------------

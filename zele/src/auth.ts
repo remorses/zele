@@ -293,9 +293,40 @@ export function accountSelector({ email, appId }: Pick<AccountId, 'email' | 'app
   return `${email}#${appId}`
 }
 
-function selectAccounts({ accounts, selectors }: { accounts: AccountId[]; selectors?: string[] }) {
-  if (!selectors?.length) return accounts
-  return accounts.filter((account) => selectors.includes(account.email) || selectors.includes(accountSelector(account)))
+/**
+ * Mailboxes a selector list picks on a Cloudflare domain account. Any address on the domain
+ * picks its own mailbox (hello@example.com, alice@example.com); the bare domain or no
+ * selector picks every mailbox (null).
+ */
+export function cloudflareMailboxes({ account, selectors }: { account: Pick<AccountId, 'email' | 'appId'>; selectors?: string[] }): Array<string | null> {
+  if (!selectors?.length) return [null]
+  const domain = account.email.slice(account.email.lastIndexOf('@') + 1).toLowerCase()
+  const picked = selectors.flatMap((selector) => {
+    const value = selector.trim().toLowerCase()
+    if (value === domain) return [null]
+    if (value === accountSelector(account).toLowerCase()) return [account.email.toLowerCase()]
+    const at = value.lastIndexOf('@')
+    return at > 0 && value.slice(at + 1) === domain ? [value] : []
+  })
+  return picked.includes(null) ? [null] : [...new Set(picked)]
+}
+
+/**
+ * Accounts picked by --account selectors (email or email#appId). A Cloudflare account answers
+ * for every address on its domain, with one entry per picked mailbox, unless another account
+ * has that exact email.
+ */
+export function selectAccounts({ accounts, selectors }: { accounts: AccountId[]; selectors?: string[] }): Array<{ account: AccountId; mailbox: string | null }> {
+  const taken = new Set(accounts.filter((a) => a.accountType !== 'cloudflare').map((a) => a.email.toLowerCase()))
+  const domainSelectors = selectors?.filter((s) => !taken.has(s.trim().toLowerCase()))
+  return accounts.flatMap((account) => {
+    if (account.accountType === 'cloudflare') {
+      if (selectors?.length && !domainSelectors?.length) return []
+      return cloudflareMailboxes({ account, selectors: domainSelectors }).map((mailbox) => ({ account, mailbox }))
+    }
+    if (selectors?.length && !selectors.includes(account.email) && !selectors.includes(accountSelector(account))) return []
+    return [{ account, mailbox: null }]
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -893,7 +924,7 @@ export async function getClients(
   }
 
   const results = await Promise.all(
-    filtered.map(async (account): Promise<ClientEntry> => {
+    filtered.map(async ({ account, mailbox }): Promise<ClientEntry> => {
       if (account.accountType === 'zele_sh') {
         return {
           email: account.email,
@@ -910,7 +941,7 @@ export async function getClients(
           appId: account.appId,
           accountType: 'cloudflare',
           capabilities: account.capabilities,
-          client: new CloudflareMailClient({ account, loadAccess: () => loadCloudflareAccess(account) }),
+          client: new CloudflareMailClient({ account, mailbox, loadAccess: () => loadCloudflareAccess(account) }),
         }
       }
 
@@ -1054,7 +1085,7 @@ export async function getCalendarClients(
     return new Error('No accounts registered. Run: zele login')
   }
 
-  const filtered = selectAccounts({ accounts: allAccounts, selectors: accounts })
+  const filtered = selectAccounts({ accounts: allAccounts, selectors: accounts }).map((s) => s.account)
 
   if (filtered.length === 0) {
     const available = allAccounts.map(accountSelector).join(', ')
