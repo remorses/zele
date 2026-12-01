@@ -2,8 +2,8 @@
 $schema: https://holocron.so/frontmatter.json
 title: "Privacy policy"
 sidebarTitle: Privacy
-description: "How zele accesses, uses, stores, shares and deletes Google user data and @zele.sh mail. zele is a local CLI: your mail and calendar data never reaches our servers."
-icon: lucide:shield-check
+description: "How zele handles Google data, custom-domain mail in your Cloudflare account, local credentials, and the separate hosted @zele.sh service."
+icon: "lucide:shield-check"
 prompt: |
   Privacy policy for Google OAuth verification of zele. Describe the local CLI
   from @/zele/src/auth.ts (scopes), @/website/src/oauth-handoff.ts (login
@@ -13,9 +13,11 @@ prompt: |
   @/website/src/db.ts, @/website/src/inbox-store.ts, @/website/src/email-rules.ts.
   Include the Limited Use disclosure from
   @https://developers.google.com/terms/api-services-user-data-policy
+  Distinguish custom-domain mail in the user's Cloudflare account, implemented
+  in @/zele/src/cloudflare-api.ts and @/zele/src/cloudflare-client.ts.
 ---
 
-**Effective date:** November 21, 2026
+**Effective date:** December 1, 2026
 
 zele is an **email and calendar client that runs on your computer**. When you connect a Google account, zele reads and changes your mail and calendar by talking to Google directly from your machine. Your Gmail and Google Calendar data **never passes through and is never stored on zele servers**. Only login with zele's own client goes through zele.sh, as described in [How login works](#how-login-works).
 
@@ -99,6 +101,18 @@ zele does not use Google Workspace API data to develop, improve or train general
 ## Other email accounts
 
 Microsoft and IMAP/SMTP accounts work the **same local way**. zele talks to Microsoft or your mail provider directly. Tokens, passwords and cached mail stay in `~/.zele/sqlite.db` on your computer.
+
+## Custom-domain mail in your Cloudflare account
+
+When you run **`zele domain setup <domain>`**, zele uses Cloudflare OAuth to configure receiving, sending, a Worker, and an R2 bucket in your account. The CLI exchanges and refreshes tokens directly with Cloudflare. No server API token or OAuth client secret is embedded in the CLI for this feature.
+
+**We do not receive or see your custom-domain mailbox through this architecture.** The CLI calls Cloudflare APIs directly, without a zele-operated mail proxy or storage. Cloudflare processes incoming and outgoing mail. External senders and recipients receive the messages you exchange. Your computer downloads message content to display it, and an AI agent that runs zele receives its command output.
+
+**Storage:** raw received mail and saved Sent copies live in your R2 bucket. Sender, recipient, and subject fields also appear in encoded object keys for listings. This encoding is not encryption. OAuth credentials and account settings live unencrypted in `~/.zele/sqlite.db` on your machine, protected by local file permissions. Cloudflare permissions cover more than this mailbox. Read the [permissions and trust details](./docs/cloudflare-mail.mdx#permissions-and-trust) before you authorize access.
+
+**Removal:** `zele domain remove <domain>` removes zele's routing for the domain and its local account. Stored mail remains unless you pass `--delete-mail`, which permanently deletes that domain's messages in all folders. The shared Worker and bucket, DNS records, Email Sending configuration, and OAuth grants remain. Revoke OAuth access and remove unused resources through Cloudflare separately. Other machines can retain credentials and local files.
+
+This feature is **separate from hosted `@zele.sh` inboxes**, whose data we do store as described below.
 
 ## The @zele.sh address service
 

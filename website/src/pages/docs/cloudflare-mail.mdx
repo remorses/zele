@@ -1,0 +1,145 @@
+---
+$schema: https://holocron.so/frontmatter.json
+title: "Self-host custom-domain mail on Cloudflare"
+sidebarTitle: "Cloudflare mail"
+description: "Set up mail in your own Cloudflare account with one command. Learn where messages live, what OAuth allows, and how updates and removal work."
+icon: "lucide:cloud"
+prompt: |
+  Explain custom-domain mail from @/zele/src/cloudflare-api.ts,
+  @/zele/src/cloudflare-client.ts, @/zele/src/commands/domain.ts,
+  @/zele/src/auth.ts and @/zele/src/commands/mail.ts.
+  Show one-command setup, direct Cloudflare API boundaries, privacy and OAuth
+  scope limits, shared resources, separate grants per machine, Worker updates,
+  removal and the supported mail commands. Distinguish hosted @zele.sh inboxes.
+---
+
+**Self-host a mailbox with one command**, thanks to Cloudflare OAuth:
+
+```bash
+zele domain setup example.com
+```
+
+Authorize zele in Cloudflare. Setup configures Email Sending, Email Routing, an R2 bucket, and a small receive-only Worker in **your account**. You do not need Wrangler, a server API token, or an OAuth client secret.
+
+In **agent or non-interactive shells**, setup returns the authorization link and continues in a background daemon for up to 10 minutes. Do not wrap it in a shell background process. Approve the browser request, then run `zele domain status example.com`. Status exits with code 1 while setup runs or when the domain has no local account. Interactive terminals stay attached and show progress. If your browser runs on another machine, open its final localhost redirect URL on the CLI machine to finish the callback.
+
+**Your account, your mailbox.** Before the OAuth link, setup explains what it creates, where mail and credentials stay, and which permissions you grant. The CLI talks directly to Cloudflare. Neither your mail nor your OAuth credentials pass through zele servers. Review the [open-source code](https://github.com/remorses/zele) before authorizing.
+
+## Before setup
+
+Your domain must use an **active Cloudflare DNS zone**. Enable R2 in the Cloudflare dashboard first. R2 activation needs a payment method, even if your usage fits its free allowance.
+
+**Check existing mail delivery first.** Email Routing needs Cloudflare MX records. Existing MX records for another mail provider can block setup. Use a subdomain to keep your main mailbox unchanged:
+
+```bash
+zele domain setup mail.example.com --address support
+```
+
+Sending to **arbitrary recipients requires Workers Paid**. Workers Free permits only verified destination addresses. `--receive-only` skips sending onboarding. It does not reduce OAuth permissions or disable an existing sending configuration. Cloudflare bills your account for usage.
+
+## One account per domain
+
+**`hello@example.com` is the default From address**, not a separate inbox for each recipient. One zele account lists all messages received for the configured domain. Use `--address tommy` or `--address tommy@example.com` to change the default address.
+
+At the **zone apex**, setup enables catch-all by default. Existing literal address rules take precedence over catch-all. An enabled catch-all that sends elsewhere causes a conflict instead of being replaced. Subdomains use an address rule for `--address`, not a catch-all.
+
+```bash
+zele domain setup example.com --no-catch-all --address tommy
+zele mail list --account tommy@example.com
+```
+
+**`--no-catch-all` creates or enables the selected address rule** and disables zele's apex catch-all. It does not delete other literal rules. Previous address rules can remain after you change `--address`. Manage unwanted rules in Cloudflare.
+
+## Where your mail goes
+
+**No zele-operated mail proxy or storage receives your mailbox contents.** The CLI calls Cloudflare directly. We, the zele creators, do not receive or see your custom-domain emails through this architecture.
+
+```diagram
+External sender ──> Cloudflare Email Routing ──> email Worker ──> your R2 bucket
+                                                                    ^
+Your computer: zele CLI ──> Cloudflare R2 API ─────────────────────────┘
+                       │     list, download, save, move, delete
+                       v
+                 Cloudflare Email Sending API ──> external recipient
+                       send_raw
+
+All Cloudflare mail resources above belong to your Cloudflare account.
+zele.sh is not a mail proxy, storage service, or OAuth token relay for this feature.
+```
+
+**The Worker receives mail while your computer is off.** Its only handler is `email()`, which writes raw messages to R2. It has no mailbox HTTP API or shared secret. Sending does not pass through the Worker. The CLI builds MIME and calls Cloudflare's `send_raw` API, then saves a Sent copy in R2.
+
+**Mail does leave Cloudflare.** External senders and recipients exchange it with Cloudflare. The CLI downloads messages to your computer and parses them locally. Attachments you save remain on disk. A terminal, script, or AI agent that runs zele can retain its output under its own rules. This is not end-to-end encryption.
+
+**Local credentials** and domain settings live in `~/.zele/sqlite.db`, alongside records of messages shown by `mail read`. Credentials are unencrypted and protected by file permissions. The Cloudflare client currently downloads message content on each read rather than caching it in the local Thread table. Other connected providers can have local mail caches in the same database.
+
+This differs from **free `@zele.sh` inboxes**, which use zele-operated storage. See the [privacy policy](../privacy.mdx) for both services.
+
+## Permissions and trust
+
+**No lock-in to zele.** You own the Cloudflare resources and your domain's routing. Messages are raw MIME, a standard email format, not a zele-only database. Download the R2 objects as `.eml` files to import them into another mail tool. To move delivery to another provider, change your domain's routing and DNS records. Moving providers does not require access to a zele-operated service.
+
+**OAuth uses PKCE** and a registered public-client ID, not an embedded server API token or client secret. Authorization and token refresh go directly to Cloudflare. The browser returns to `http://localhost:8089` on the machine running setup.
+
+Setup requests these **scopes**:
+
+| Scope                      | Used for                                                |
+| -------------------------- | ------------------------------------------------------- |
+| `zone.read`                | Find the active zone and its account                    |
+| `zone-settings.write`      | Configure Email Routing DNS                             |
+| `email-routing-rule.write` | Create, inspect, and remove routing rules               |
+| `email-sending.write`      | Onboard the sending domain and send mail                |
+| `workers-scripts.write`    | Deploy the receiving Worker and inspect its version     |
+| `workers-r2.write`         | Create the bucket and list, read, write, or delete mail |
+| `offline_access`           | Refresh access without a new browser consent each time  |
+
+**These are not mailbox-only permissions.** Depending on the resources you authorize, the grant can allow changes to other Workers, R2 data, routing, and zone settings. You trust the installed CLI and its dependencies with that access. Account administrators can restrict OAuth applications. Revoke zele's grant in Cloudflare to stop future authorized API access; existing routing and the Worker remain until you remove them.
+
+## Updates and another machine
+
+**Run setup again after a zele upgrade.** Preserve your desired routing and sending flags on every rerun. They are not saved as defaults:
+
+```bash
+zele domain status example.com
+zele domain setup example.com --no-catch-all --address tommy --receive-only
+```
+
+Setup finds **shared resources** in your Cloudflare account. The Worker and bucket are both named `zele-domain-mail`. The `ZELE_WORKER_VERSION` binding identifies the Worker. The `.zele` object identifies the bucket. Setup refuses a foreign Worker or nonempty unmarked bucket. An empty unmarked bucket can be adopted.
+
+**Worker versions are separate from zele versions.** Setup uploads a missing or older Worker and refuses to downgrade a newer one. `domain status` checks the deployed version. Inbox listings can warn from version metadata on stored messages; that warning is not a live deployment check.
+
+On a **second machine**, install the same or a newer zele and run setup with the same intended flags. It uses the existing remote mailbox and creates a separate OAuth grant locally. Cloudflare rotates refresh tokens. Do not copy a grant for simultaneous use on two machines. Concurrent token refreshes by processes on one machine can still require a new login. Read-before-reply records are local to each machine.
+
+## Mail commands and limits
+
+**Core mail commands work** with `--account hello@example.com`: list, read, search, send, reply, forward, archive, trash, untrash, attachment list/get, and watch. `--from` can select any address on the domain. Replies use a matching address from the original message's To header when available, otherwise the default From address.
+
+```bash
+zele mail search invoice --account hello@example.com
+zele mail list --account hello@example.com --folder sent --filter invoice
+zele mail watch --account hello@example.com --filter invoice --timeout 600
+```
+
+**Search is a case-insensitive substring match**, not Gmail query syntax. It checks indexed subject, sender name/address, and To addresses. There is no body search or `from:`, `subject:`, unread, date, or Boolean operator support. `mail search` checks the inbox. Use `mail list --folder <folder> --filter <text>` for another folder. Each filtered request scans roughly 1,000 objects at most. A scan can end before the mailbox ends. Listings with results can include a continuation token for `--page`.
+
+**There are no unread flags, stars, spam folders, drafts, labels, Gmail filters, or calendars.** Each stored message is one list item, not an aggregated conversation. Available folders are `inbox`, `sent`, `archive`, and `trash`. Archive and trash download, upload, and delete an object, so IDs change after a move. Trash has no automatic expiry.
+
+**Watch polls R2** every 15 seconds by default. It checks recent matches, not a durable event log, and can miss bursts beyond its recent-message window. Cloudflare API rate limits apply to mail reads, moves, setup, and watch. Increase `--interval` when needed. A send with an uncertain outcome must not be retried automatically. A failed Sent copy after acceptance is a warning, not permission to resend.
+
+### R2 storage format
+
+**One bucket and Worker serve all configured domains** in a Cloudflare account. Raw messages use keys like `<domain>/<folder>/<stamp>.<index>`. The timestamp counts down so listings put newest mail first. The base64url index holds shortened header fields for listing without downloading bodies. Encoding is not encryption; anyone with access to object names can decode those fields. Long headers can be truncated in listings and search, while the raw message remains intact.
+
+## Stop receiving or remove mail
+
+**Removal affects all machines** that use the domain because receiving rules are remote:
+
+```bash
+zele domain remove example.com
+# Permanent deletion of this domain's messages in every folder:
+zele domain remove example.com --delete-mail
+```
+
+Without **`--delete-mail`**, messages stay in R2. The command removes zele routing for the domain and the account on the current machine. It leaves the shared Worker and bucket, DNS records, Email Sending configuration, and OAuth grants. Other machines retain their local accounts. Non-interactive removal needs `--force`.
+
+To finish **decommissioning**, revoke unused grants and remove unused Cloudflare resources in the dashboard. Do not delete the shared Worker or bucket while another domain uses them. Check DNS before you switch providers. Removing a local account alone does not stop Cloudflare from receiving mail.

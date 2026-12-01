@@ -9,7 +9,7 @@
 
 ## Install
 
-Multi-account email and calendar client supporting **Google OAuth**, **Microsoft OAuth** (Outlook / Hotmail), **IMAP/SMTP** (Fastmail, any provider), and free **@zele.sh** addresses. SQLite cache, YAML output.
+Multi-account email and calendar client supporting **Google OAuth**, **Microsoft OAuth** (Outlook / Hotmail), **IMAP/SMTP** (Fastmail, any provider), free **@zele.sh** addresses, and **your own domain on Cloudflare**. SQLite cache, YAML output.
 
 All CLI commands work with **Node.js** (v22.16+). The interactive TUI (`zele` with no subcommand) requires [Bun](https://bun.sh) and will auto-spawn it if available.
 
@@ -140,6 +140,50 @@ Sign-in sends a code to the owner Gmail. If that Gmail is already a zele account
 
 Inboxes work like any other account: `mail list`, `read`, `search` (`from:`, `to:`, `subject:`, `is:unread`), `watch`, `star`, `archive`, `trash`, `spam` and `attachment`. `zele logout zele` removes the session and inbox accounts from this machine; inboxes and mail stay on the server.
 
+### Your own domain with Cloudflare (send and receive)
+
+**Self-host your mailbox with one command**, thanks to Cloudflare OAuth. Mail storage, receiving, and sending use your Cloudflare account, not ours.
+
+```bash
+zele domain setup example.com                  # hello@example.com, catch-all at the zone apex
+zele mail list --account hello@example.com
+zele mail send --account hello@example.com --to bob@example.org --subject Hi --body Hello
+zele mail send --account hello@example.com --from billing@example.com --to bob@example.org --subject Invoice --body Hello
+```
+
+In **agent or non-interactive shells**, setup prints the authorization link and continues in a background daemon for up to 10 minutes. No shell backgrounding is needed. After approving, run `zele domain status example.com`. Status exits with code 1 while setup runs or when the domain has no local account. With no saved login, interactive terminals stay attached to setup and show its progress.
+
+Setup signs in to Cloudflare in the browser (OAuth, no API token to copy), then creates or updates:
+
+| Resource | What it does |
+|---|---|
+| Email Sending | onboards the domain (DKIM, SPF and bounce records) |
+| Email Routing | configures receiving DNS and routes mail to the Worker |
+| Worker `zele-domain-mail` | stores incoming mail in R2 through an email handler, with no mailbox HTTP API or shared secret |
+| R2 bucket `zele-domain-mail` | the mailbox: `<domain>/<folder>/<stamp>.<index>` |
+
+**We do not receive or see your custom-domain emails through this architecture.** The CLI calls Cloudflare directly. There is no zele-operated mail proxy or storage. Messages still travel between Cloudflare and external senders or recipients, and the CLI downloads mail to your computer to read it. An agent that runs zele can see the output you give it. This differs from the hosted `@zele.sh` service above.
+
+**No lock-in to zele.** You own the Worker, R2 bucket, and domain routing. Mail is stored as raw MIME messages that you can download as `.eml` files and import into another mail tool. You can change your domain's routing to another provider. OAuth credentials stay on your computer, and you can revoke zele's access in Cloudflare. Review the [open-source code](https://github.com/remorses/zele) before granting access. The setup command explains this before showing the OAuth link.
+
+**Requirements:** an active Cloudflare DNS zone, R2 enabled in the dashboard, and Workers Paid to send to arbitrary recipients. Workers Free sends only to verified addresses. Existing MX records can conflict with Email Routing. Use a subdomain if your main domain already receives mail elsewhere.
+
+Each domain has **one account** with a combined mailbox. The default From address is `hello@<domain>`; `--address tommy` changes it. Catch-all is the default at the zone apex. Subdomains receive only `--address`. Use `--no-catch-all` to select address-only routing at the apex. Existing literal routing rules still take precedence.
+
+```bash
+zele domain setup mail.example.com --address support
+zele domain setup example.com --no-catch-all --address tommy
+zele domain setup example.com --receive-only  # skip sending onboarding, not a permission restriction
+zele domain status example.com
+zele domain list
+```
+
+Run **`zele domain setup <domain>` again** after a zele upgrade to update the Worker. Keep your intended `--no-catch-all` and `--receive-only` flags on reruns. Setup refuses to downgrade a newer Worker. On a second machine, run setup for a separate OAuth grant instead of copying Cloudflare credentials.
+
+`zele domain remove <domain>` stops zele routing and removes the local account. Mail stays in R2 unless you pass `--delete-mail`. The shared Worker, bucket, DNS records, and Email Sending configuration stay.
+
+Supported commands include list, read, plain-text search, send, reply, forward, archive, trash, attachments, and watch. There is **no unread, star, spam, draft, label, or calendar support**. Read the [Cloudflare mail guide](./website/src/pages/docs/cloudflare-mail.mdx) for data flow, permissions, search limits, and removal details.
+
 ### Account management
 
 ```bash
@@ -149,7 +193,9 @@ zele logout         # remove credentials
 
 ### Use zele on another machine
 
-All zele state is in one **SQLite file**: `~/.zele/sqlite.db`. It holds every account, its OAuth tokens or IMAP password, the zele.sh session, and the mail cache. Copy it to log in on another machine (a server, a VM, an agent box) without a browser.
+Local zele state is in one **SQLite file**: `~/.zele/sqlite.db`. It holds accounts, OAuth tokens or IMAP passwords, the zele.sh session, and mail caches. You can copy it for Google, Microsoft, IMAP, and zele.sh accounts.
+
+**Cloudflare exception:** run `zele domain setup <domain>` separately on each machine. Cloudflare rotates refresh tokens. Two copies of the same grant can invalidate each other. Do not use the database-copy procedure below for Cloudflare accounts.
 
 ```bash
 # on the machine that is logged in: make one consistent file (zele uses WAL mode)
@@ -401,19 +447,19 @@ Google and IMAP/SMTP accounts work side by side — `mail list` merges results f
 
 ### Feature compatibility
 
-| Feature | Google | IMAP/SMTP | zele.sh |
-|---|---|---|---|
-| List, read, search emails | yes | yes | yes |
-| Send, reply, forward | yes | yes (requires SMTP) | no (receive only) |
-| Star, archive, trash, mark read | yes | yes | yes |
-| Drafts | yes | yes | no |
-| Attachments | yes | yes | yes |
-| Watch for new emails | yes | yes | yes |
-| Date/sender/subject filters | yes | yes | from/to/subject only |
-| Labels | yes | no (IMAP uses folders) | no |
-| Filters | yes | no | no |
-| Calendar | yes | no | no |
-| Gmail search operators | full | subset (see table above) | from:, to:, subject:, is:unread |
+| Feature | Google | IMAP/SMTP | zele.sh | Own domain (Cloudflare) |
+|---|---|---|---|---|
+| List, read, search emails | yes | yes | yes | yes (search matches text in from, to, subject) |
+| Send, reply, forward | yes | yes (requires SMTP) | no (receive only) | yes |
+| Star, archive, trash, mark read | yes | yes | yes | archive and trash only |
+| Drafts | yes | yes | no | no |
+| Attachments | yes | yes | yes | yes |
+| Watch for new emails | yes | yes | yes | yes |
+| Date/sender/subject filters | yes | yes | from/to/subject only | no |
+| Labels | yes | no (IMAP uses folders) | no | no |
+| Filters | yes | no | no | no |
+| Calendar | yes | no | no | no |
+| Gmail search operators | full | subset (see table above) | from:, to:, subject:, is:unread | plain text only |
 
 ## Output
 

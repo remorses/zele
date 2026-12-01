@@ -2,12 +2,14 @@
 $schema: https://holocron.so/frontmatter.json
 title: "Email and calendar CLI for you and your agents"
 sidebarTitle: Home
-description: "zele is a multi-account email and calendar CLI for Gmail, Outlook, IMAP/SMTP, and Google Calendar, with free @zele.sh addresses and YAML output built for AI agents."
+description: "Email and calendar CLI for you and your agents. Connect Gmail or Outlook, or self-host custom-domain mail in your Cloudflare account with one command."
 icon: lucide:home
 prompt: |
   Homepage for the zele docs site. Hero from @/website/src/components/hero-section.tsx,
   body imported from @/README.md. End with a short privacy section that explains
   why zele requests Google data and links the privacy policy and terms.
+  Explain the own-Cloudflare mail boundary from @/zele/src/cloudflare-api.ts
+  and @/zele/src/cloudflare-client.ts, distinct from hosted @zele.sh inboxes.
 ---
 
 import { HeroSection } from '../components/hero-section.tsx'
@@ -20,6 +22,12 @@ import Readme from '../../../README.md'
 </Above>
 
 <Readme />
+
+## Your Cloudflare mailbox stays under your control
+
+**One command self-hosts mail:** `zele domain setup example.com`. Your Cloudflare account runs receiving, storage, and sending. The CLI talks directly to Cloudflare. No zele-operated mail proxy or storage receives your custom-domain emails.
+
+Mail still travels to external senders and recipients, and your computer downloads it to read it. This is **not the hosted `@zele.sh` service**. Read the [Cloudflare mail guide](./docs/cloudflare-mail.mdx) for permissions, local credentials, and limits.
 
 ## Privacy and your Google data
 

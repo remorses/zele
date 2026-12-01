@@ -37,7 +37,7 @@ export function registerWatchCommands(cli: ZeleCli) {
     )
     .option('--interval [interval]', z.string().describe('Poll interval in seconds (default: 15)'))
     .option('--folder [folder]', z.string().describe('Folder to watch (default: inbox)'))
-    .option('--filter [filter]', z.string().describe('Filter messages (from:, to:, cc:, subject:, is:unread, is:starred, has:attachment, -negate). See https://support.google.com/mail/answer/7190'))
+    .option('--filter [filter]', z.string().describe('Provider filter. Google supports from:, to:, subject: and other Gmail operators. Cloudflare uses plain substring text in indexed from/to/subject fields, not operators. See https://support.google.com/mail/answer/7190'))
     .option('--timeout [timeout]', z.string().describe('Max seconds to wait before exiting with code 1 (default: no timeout). Waiting days is fine, e.g. 259200 = 3 days'))
     .action(async (options, ctx) => {
       const out: Output = createOutput(ctx)

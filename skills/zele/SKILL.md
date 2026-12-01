@@ -3,7 +3,8 @@ name: zele
 repo: remorses/zele
 description: >
   zele is a multi-account email and calendar CLI for Gmail, IMAP/SMTP
-  (Fastmail, Outlook, any provider), and Google Calendar. It reads,
+  (Fastmail, Outlook, any provider), custom-domain mail in your own Cloudflare account,
+  and Google Calendar. It reads,
   searches, sends, replies, forwards, archives, stars, and trashes emails,
   waits for replies with `zele mail watch` (run it in a background shell
   after sending), manages drafts, labels, attachments, and Gmail filters,
@@ -118,6 +119,8 @@ zele mail read <thread_id> --account me@example.com
     - If the owner Gmail is not a zele account, the code is emailed and the command prints `Rerun with: zele login zele --owner ... --code <code>`. Ask the user for the code.
     - `zele inbox delete <address> --force` deletes the inbox and all its mail. The address can **never** be created again, so confirm with the user first.
     - `zele logout zele --force` removes the session and the inbox accounts from this machine. Inboxes and mail stay on the server.
-13. **Use zele on another machine** by copying `~/.zele/sqlite.db`, following the README "Use zele on another machine" section (`sqlite3 ... ".backup"`, then `scp`). Ask the user before copying it anywhere.
+13. **Own domain with Cloudflare (send and receive).** `zele domain setup example.com` uses OAuth to self-host mail in the user's Cloudflare account. No zele-operated mail proxy or storage receives the mailbox. One account covers the domain, with `hello@<domain>` as its default From address. Catch-all is the default only at the zone apex. Subdomains receive only `--address`. Preserve `--no-catch-all` and `--receive-only` on setup reruns, including Worker updates. Search and watch filters are plain text across indexed from/to/subject fields, not Gmail operators. Use the README's Cloudflare mail guide for limits and removal details. Thread IDs change on archive or trash.
+14. **Use zele on another machine** by copying `~/.zele/sqlite.db`, following the README "Use zele on another machine" section (`sqlite3 ... ".backup"`, then `scp`). Ask the user before copying it anywhere.
+    - **Cloudflare exception:** run `zele domain setup <domain>` separately on each machine. Never copy a Cloudflare grant for concurrent use. Refresh tokens rotate and copied grants can invalidate each other.
     - The file holds unencrypted IMAP passwords and OAuth refresh tokens. Never print it, `cat` it, upload it, or send it through chat or email.
     - Copies do not sync. Run `zele mail read <thread-id>` on the machine that will reply, because read marks are per machine.
