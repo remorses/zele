@@ -10,10 +10,10 @@ zele mail list --account hello@example.com
 zele mail send --account hello@example.com --to bob@example.org --subject Hi --body Hello
 ```
 
-- Catch-all is the default at the zone apex. Subdomains use an address rule. Use `--no-catch-all` for address-only routing at the apex; other literal rules stay unchanged.
+- Catch-all is the default at the zone apex. Subdomains use an address rule. Use `--no-catch-all` for address-only routing at the apex, and `--catch-all` to switch back; other literal rules stay unchanged.
 - Send from any address on the domain with `--from`. Replies go out from the address the mail was delivered to, taken from the SMTP envelope, never from the sender-controlled To header. Colleagues on the same domain are normal reply recipients.
-- Run setup again to update the Worker after a zele upgrade, or to add the same domain on another machine with a separate OAuth grant. Keep your intended `--no-catch-all` and `--receive-only` flags on reruns. Setup refuses a foreign Worker or nonempty unmarked bucket and never downgrades a newer Worker.
-- `zele domain status` shows the Worker version, sending and receiving. `zele domain list` and `zele domain remove` manage domains.
+- Run setup again to update the Worker after a zele upgrade, or to add the same domain on another machine with a separate OAuth grant. Reruns keep the live routing mode, so a plain rerun never widens address-only routing to catch-all. Keep `--receive-only` on reruns of receive-only domains. Setup refuses a foreign Worker or nonempty unmarked bucket and never downgrades a newer Worker.
+- `zele domain status` shows the Worker version, sending and receiving, and the error of a failed or unfinished background setup (`last_setup`). It exits 1 when setup failed or receiving does not work. `zele domain list` and `zele domain remove` manage domains; `domain remove` is not exposed as an MCP tool.
 - Setup never replaces another mail provider's MX records. Before login and before any Cloudflare change, it looks up the domain's MX records in public DNS. If they point to another provider (for example Google Workspace), it stops and suggests a subdomain, such as `zele domain setup mail.example.com`. Reruns check again. Email Routing MX records do not stop setup.
 - Errors explain the fix, for example a domain that is not in Cloudflare, R2 that is not enabled, or a plan that only sends to verified addresses.
 

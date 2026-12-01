@@ -21,7 +21,7 @@ zele domain setup example.com
 
 Authorize zele in Cloudflare. Setup configures Email Sending, Email Routing, an R2 bucket, and a small receive-only Worker in **your account**. You do not need Wrangler, a server API token, or an OAuth client secret.
 
-In **agent or non-interactive shells**, setup returns the authorization link and continues in a background daemon for up to 10 minutes. Do not wrap it in a shell background process. Approve the browser request, then run `zele domain status example.com`. Status exits with code 1 while setup runs or when the domain has no local account. Interactive terminals stay attached and show progress. If your browser runs on another machine, open its final localhost redirect URL on the CLI machine to finish the callback.
+In **agent or non-interactive shells**, setup returns the authorization link and continues in a background daemon for up to 10 minutes. Do not wrap it in a shell background process. Approve the browser request, then run `zele domain status example.com`. Status exits with code 1 while setup runs, after a failed or unfinished setup (it prints the error as `last_setup`), when receiving does not work, or when the domain has no local account. Interactive terminals stay attached and show progress. If your browser runs on another machine, open its final localhost redirect URL on the CLI machine to finish the callback.
 
 **Your account, your mailbox.** Before the OAuth link, setup explains what it creates, where mail and credentials stay, and which permissions you grant. The CLI talks directly to Cloudflare. Neither your mail nor your OAuth credentials pass through zele servers. Review the [open-source code](https://github.com/remorses/zele) before authorizing.
 
@@ -56,7 +56,7 @@ zele domain setup example.com --no-catch-all --address tommy
 zele mail list --account tommy@example.com
 ```
 
-**`--no-catch-all` creates or enables the selected address rule** and disables zele's apex catch-all. It does not delete other literal rules. Previous address rules can remain after you change `--address`. Manage unwanted rules in Cloudflare.
+**`--no-catch-all` creates or enables the selected address rule** and disables zele's apex catch-all. It does not delete other literal rules. Previous address rules can remain after you change `--address`. Manage unwanted rules in Cloudflare. To switch back, run `zele domain setup example.com --catch-all`.
 
 ## Where your mail goes
 
@@ -105,11 +105,11 @@ Setup requests these **scopes**:
 
 ## Updates and another machine
 
-**Run setup again after a zele upgrade.** Preserve your desired routing and sending flags on every rerun. They are not saved as defaults:
+**Run setup again after a zele upgrade.** A rerun **keeps the live routing mode**: address-only routing stays address-only, so a plain rerun never widens it to catch-all. `--receive-only` is not saved; `domain status` prints the update command with it when sending is off:
 
 ```bash
 zele domain status example.com
-zele domain setup example.com --no-catch-all --address tommy --receive-only
+zele domain setup example.com --receive-only
 ```
 
 Setup finds **shared resources** in your Cloudflare account. The Worker and bucket are both named `zele-domain-mail`. The `ZELE_WORKER_VERSION` binding identifies the Worker. The `.zele` object identifies the bucket. Setup refuses a foreign Worker or nonempty unmarked bucket. An empty unmarked bucket can be adopted.

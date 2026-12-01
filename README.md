@@ -177,7 +177,7 @@ zele mail send --account hello@example.com --to bob@example.org --subject Hi --b
 zele mail send --account hello@example.com --from billing@example.com --to bob@example.org --subject Invoice --body Hello
 ```
 
-In **agent or non-interactive shells**, setup prints the authorization link and continues in a background daemon for up to 10 minutes. No shell backgrounding is needed. After approving, run `zele domain status example.com`. Status exits with code 1 while setup runs or when the domain has no local account. With no saved login, interactive terminals stay attached to setup and show its progress.
+In **agent or non-interactive shells**, setup prints the authorization link and continues in a background daemon for up to 10 minutes. No shell backgrounding is needed. After approving, run `zele domain status example.com`. Status exits with code 1 while setup runs, after a failed or unfinished setup (it prints the error as `last_setup`), when receiving does not work, or when the domain has no local account. With no saved login, interactive terminals stay attached to setup and show its progress.
 
 Setup signs in to Cloudflare in the browser (OAuth, no API token to copy), then creates or updates:
 
@@ -204,7 +204,7 @@ zele domain status example.com
 zele domain list
 ```
 
-Run **`zele domain setup <domain>` again** after a zele upgrade to update the Worker. Keep your intended `--no-catch-all` and `--receive-only` flags on reruns. Setup refuses to downgrade a newer Worker. On a second machine, run setup for a separate OAuth grant instead of copying Cloudflare credentials.
+Run **`zele domain setup <domain>` again** after a zele upgrade to update the Worker. Reruns keep the live routing mode, so address-only routing never widens to catch-all; `--catch-all` switches back. Keep `--receive-only` on reruns of receive-only domains (`domain status` prints the right command). Setup refuses to downgrade a newer Worker. On a second machine, run setup for a separate OAuth grant instead of copying Cloudflare credentials.
 
 `zele domain remove <domain>` stops zele routing and removes the local account. Mail stays in R2 unless you pass `--delete-mail`. The shared Worker, bucket, DNS records, and Email Sending configuration stay.
 
