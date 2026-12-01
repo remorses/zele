@@ -1,5 +1,11 @@
+import { execFile } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { promisify } from 'node:util'
 import { expect, test } from 'vitest'
-import { WORKER_JS, decodeKeyIndex, decodeMailbox, encodeMailbox, mailProviderConflict, messageKey, parseObjectKey, parseThreadId, rawHeaderGetter, stampTime } from './cloudflare-api.js'
+import { WORKER_JS, decodeKeyIndex, decodeMailbox, encodeMailbox, mailProviderConflict, messageKey, parseObjectKey, parseThreadId, pickRoutingMode, rawHeaderGetter, stampTime } from './cloudflare-api.js'
 
 // The Worker and the CLI must write the same key index, or list output differs by folder.
 async function runWorker({ to, from = 'bounce@sender.example', headers }: { to: string; from?: string; headers: Record<string, string> }) {
@@ -200,4 +206,71 @@ test('setup refuses a host that receives mail through another provider', () => {
   // No MX, or a null MX ("0 ."), means the host receives no mail.
   expect(mailProviderConflict({ domain: 'example.com', records: [] })).toBe(null)
   expect(mailProviderConflict({ domain: 'example.com', records: [{ exchange: '', priority: 0 }] })).toBe(null)
+})
+
+test('setup reruns keep the live routing mode unless a flag asks for another', () => {
+  const pick = (requested: 'catch-all' | 'address' | undefined, apex: boolean, catchAllIsOurs: boolean, addressRuleIsOurs: boolean) =>
+    pickRoutingMode({ requested, apex, catchAllIsOurs, addressRuleIsOurs })
+  expect({
+    firstSetup: pick(undefined, true, false, false),
+    rerunCatchAll: pick(undefined, true, true, false),
+    rerunAddressOnly: pick(undefined, true, false, true),
+    switchToCatchAll: pick('catch-all', true, false, true),
+    switchToAddress: pick('address', true, true, false),
+    subdomain: pick(undefined, false, false, false),
+  }).toMatchInlineSnapshot(`
+    {
+      "firstSetup": "catch-all",
+      "rerunAddressOnly": "address",
+      "rerunCatchAll": "catch-all",
+      "subdomain": "address",
+      "switchToAddress": "address",
+      "switchToCatchAll": "catch-all",
+    }
+  `)
+})
+
+test('domain status reports a failed or unfinished detached setup and exits 1', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zele-domain-status-'))
+  const status = () =>
+    promisify(execFile)('bun', ['src/cli.ts', 'domain', 'status', 'example.com'], {
+      cwd: path.resolve(import.meta.dirname, '..'),
+      env: { ...process.env, HOME: home, AI_AGENT: 'opencode' },
+      timeout: 15_000,
+    }).then(
+      (r) => ({ code: 0, out: r.stdout + r.stderr }),
+      (e: { code: number; stdout: string; stderr: string }) => ({ code: e.code, out: e.stdout + e.stderr }),
+    )
+  try {
+    expect(await status()).toMatchObject({ code: 1, out: expect.stringContaining('example.com is not set up on this machine') })
+
+    const db = new DatabaseSync(path.join(home, '.zele', 'sqlite.db'))
+    const insert = (state: string, error: string | null) =>
+      db.prepare('INSERT OR REPLACE INTO DomainSetup (domain, status, error, updatedAt) VALUES (?, ?, ?, ?)').run('example.com', state, error, new Date().toISOString())
+    insert('failed', 'R2 is not enabled for this Cloudflare account')
+    const failed = await status()
+    insert('running', null)
+    const stopped = await status()
+    db.close()
+    expect({ failed, stopped }).toMatchInlineSnapshot(`
+      {
+        "failed": {
+          "code": 1,
+          "out": "domain: example.com
+      last_setup: 'failed: R2 is not enabled for this Cloudflare account'
+      # Run setup again: zele domain setup example.com
+      ",
+        },
+        "stopped": {
+          "code": 1,
+          "out": "domain: example.com
+      last_setup: stopped before it finished (browser approval timed out or the process was killed)
+      # Run setup again: zele domain setup example.com
+      ",
+        },
+      }
+    `)
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
 })

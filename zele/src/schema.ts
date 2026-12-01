@@ -187,8 +187,16 @@ export const zeleShSession = s.sqliteTable('ZeleShSession', {
   createdAt: isoDate('createdAt').notNull(),
 })
 
+/** Last unfinished or failed `zele domain setup` per domain. Detached setups print nothing, so status reads this. */
+export const domainSetup = s.sqliteTable('DomainSetup', {
+  domain: s.text('domain').primaryKey().notNull(),
+  status: s.text('status', { enum: ['running', 'failed'] }).notNull(),
+  error: s.text('error'),
+  updatedAt: isoDate('updatedAt').notNull(),
+})
+
 export const relations = defineRelations(
-  { account, thread, label, profile, calendarList, threadRead, syncState, zeleShSession },
+  { account, thread, label, profile, calendarList, threadRead, syncState, zeleShSession, domainSetup },
   (r) => ({
     account: {
       threads: r.many.thread(),

@@ -256,7 +256,7 @@ export class CloudflareMailClient {
     this.warnedOutdated = true
     console.warn(
       newest < WORKER_VERSION
-        ? `# The zele-domain-mail Worker for ${this.domain} is v${newest}, this zele needs v${WORKER_VERSION}. Update it with: zele domain setup ${this.domain}`
+        ? `# The zele-domain-mail Worker for ${this.domain} is v${newest}, this zele needs v${WORKER_VERSION}. See the update command: zele domain status ${this.domain}`
         : `# The zele-domain-mail Worker for ${this.domain} is v${newest}, newer than this zele (v${WORKER_VERSION}). Update zele: npm i -g zele`,
     )
   }

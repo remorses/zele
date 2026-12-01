@@ -192,8 +192,7 @@ export default {
 // OAuth (PKCE public client registered in zele's Cloudflare account)
 // ---------------------------------------------------------------------------
 
-// TODO: make the client public (needs a TXT record on zele.sh for domain verification).
-// Private clients only work for members of the account that owns them.
+// Public client with a verified publisher, so any Cloudflare account can authorize it.
 // https://developers.cloudflare.com/fundamentals/oauth/create-an-oauth-client/#private-and-public-clients
 export const CLOUDFLARE_CLIENT_ID = 'b069469b434a570ab6e591f07d1a04d3'
 const AUTHORIZE_URL = 'https://dash.cloudflare.com/oauth2/auth'
@@ -510,19 +509,52 @@ function matchesAddress(matchers: RoutingMatcher[] | undefined, address: string)
   return (matchers ?? []).some((m) => m.type === 'literal' && m.value?.toLowerCase() === address)
 }
 
+type RoutingRule = { id?: string; enabled?: boolean; actions?: RoutingAction[]; matchers?: RoutingMatcher[] }
+
+/** Every routing rule of the zone. One list call returns at most 50, so iterate the pages. */
+function listRoutingRules({ cf, zoneId, domain }: { cf: Cloudflare; zoneId: string; domain: string }) {
+  return cfCall({
+    action: 'Email Routing rules lookup',
+    domain,
+    run: async () => {
+      const rules: RoutingRule[] = []
+      for await (const rule of cf.emailRouting.rules.list({ zone_id: zoneId, per_page: 50 })) rules.push(rule)
+      return rules
+    },
+  })
+}
+
+export type RoutingMode = 'catch-all' | 'address'
+
+/**
+ * Catch-all exists only at the zone apex. Without an explicit mode, a rerun keeps the live mode,
+ * so `zele domain setup <domain>` never widens address-only routing to catch-all.
+ */
+export function pickRoutingMode({ requested, apex, catchAllIsOurs, addressRuleIsOurs }: {
+  requested: RoutingMode | undefined
+  apex: boolean
+  catchAllIsOurs: boolean
+  addressRuleIsOurs: boolean
+}): RoutingMode {
+  if (!apex) return 'address'
+  if (requested) return requested
+  if (catchAllIsOurs) return 'catch-all'
+  return addressRuleIsOurs ? 'address' : 'catch-all'
+}
+
 /**
  * Turns on Email Routing (MX, SPF, DKIM) for the domain, then routes its mail to the Worker.
- * The catch-all belongs to the zone apex, so callers only pass catchAll for apex domains.
+ * `mode` undefined keeps the current routing mode (see pickRoutingMode).
  * Never takes over a catch-all or address rule that sends mail somewhere else.
  */
-export async function ensureRouting({ cf, zoneId, zoneName, domain, catchAll, address }: {
+export async function ensureRouting({ cf, zoneId, zoneName, domain, mode: requested, address }: {
   cf: Cloudflare
   zoneId: string
   zoneName: string
   domain: string
-  catchAll: boolean
+  mode: RoutingMode | undefined
   address: string
-}): Promise<StepResult | CloudflareApiError | CloudflareAuthError | CloudflareConflictError> {
+}): Promise<{ step: StepResult; mode: RoutingMode } | CloudflareApiError | CloudflareAuthError | CloudflareConflictError> {
   const apex = domain === zoneName
   const settings = await cfCall({ action: 'Email Routing lookup', domain, run: () => cf.emailRouting.get({ zone_id: zoneId }) })
   if (settings instanceof Error) return settings
@@ -540,9 +572,15 @@ export async function ensureRouting({ cf, zoneId, zoneName, domain, catchAll, ad
   const current = await cfCall({ action: 'Email Routing catch-all lookup', domain, run: () => cf.emailRouting.rules.catchAlls.get({ zone_id: zoneId }) })
   if (current instanceof Error) return current
   const catchAllIsOurs = Boolean(current.enabled) && sendsToWorker(current.actions)
+  const rules = await listRoutingRules({ cf, zoneId, domain })
+  if (rules instanceof Error) return rules
+  const addressRuleIsOurs = rules.some(
+    (r) => r.enabled && sendsToWorker(r.actions) && (r.matchers ?? []).some((m) => m.type === 'literal' && m.value?.toLowerCase().endsWith(`@${domain}`)),
+  )
+  const mode = pickRoutingMode({ requested, apex, catchAllIsOurs, addressRuleIsOurs })
 
-  if (catchAll) {
-    if (catchAllIsOurs) return 'exists'
+  if (mode === 'catch-all') {
+    if (catchAllIsOurs) return { step: 'exists', mode }
     const usedElsewhere = Boolean(current.enabled) && (current.actions ?? []).some((a) => a.type !== 'drop')
     if (usedElsewhere) {
       return new CloudflareConflictError({
@@ -556,13 +594,11 @@ export async function ensureRouting({ cf, zoneId, zoneName, domain, catchAll, ad
       run: () => cf.emailRouting.rules.catchAlls.update({ zone_id: zoneId, actions: [workerAction], matchers: [{ type: 'all' }], enabled: true, name: 'zele' }),
     })
     if (updated instanceof Error) return updated
-    return 'created'
+    return { step: 'created', mode }
   }
 
   // Address only: route the address first, then turn off our own catch-all. Never someone else's.
-  const rules = await cfCall({ action: 'Email Routing rules lookup', domain, run: () => cf.emailRouting.rules.list({ zone_id: zoneId, per_page: 50 }) })
-  if (rules instanceof Error) return rules
-  const forAddress = rules.result.filter((r) => matchesAddress(r.matchers, address))
+  const forAddress = rules.filter((r) => matchesAddress(r.matchers, address))
   const foreign = forAddress.find((r) => r.enabled && !sendsToWorker(r.actions))
   if (foreign) {
     return new CloudflareConflictError({ resource: `An Email Routing rule for ${address}`, hint: 'It sends mail elsewhere. Pick another --address, or delete that rule in the Cloudflare dashboard.' })
@@ -594,7 +630,7 @@ export async function ensureRouting({ cf, zoneId, zoneName, domain, catchAll, ad
     })
     if (off instanceof Error) return off
   }
-  return ruleResult
+  return { step: ruleResult, mode }
 }
 
 export interface DomainStatus {
@@ -619,7 +655,7 @@ export async function domainStatus({ cf, accountId, zoneId, zoneName, domain, ad
     cfCall({ action: 'Email Sending lookup', domain, run: () => cf.emailSending.subdomains.list({ zone_id: zoneId }) }),
     cfCall({ action: 'Email Routing lookup', domain, run: () => cf.emailRouting.get({ zone_id: zoneId }) }),
     cfCall({ action: 'Email Routing catch-all lookup', domain, run: () => cf.emailRouting.rules.catchAlls.get({ zone_id: zoneId }) }),
-    cfCall({ action: 'Email Routing rules lookup', domain, run: () => cf.emailRouting.rules.list({ zone_id: zoneId, per_page: 50 }) }),
+    listRoutingRules({ cf, zoneId, domain }),
     listMailboxes({ cf, accountId, domain }),
   ])
   if (version instanceof Error) return version
@@ -638,7 +674,7 @@ export async function domainStatus({ cf, accountId, zoneId, zoneName, domain, ad
         : `v${version} (up to date)`
   const subdomain = sending.result.find((s) => s.name === domain)
   const routesAll = domain === zoneName && Boolean(catchAll.enabled) && sendsToWorker(catchAll.actions)
-  const routesAddress = rules.result.some((r) => r.enabled && matchesAddress(r.matchers, address) && sendsToWorker(r.actions))
+  const routesAddress = rules.some((r) => r.enabled && matchesAddress(r.matchers, address) && sendsToWorker(r.actions))
   const receiving = !routing.enabled
     ? `off (Email Routing ${routing.status ?? 'disabled'})`
     : routesAll
@@ -671,9 +707,9 @@ export async function removeRouting({ cf, zoneId, zoneName, domain }: { cf: Clou
       removed++
     }
   }
-  const rules = await cfCall({ action: 'Email Routing rules lookup', domain, run: () => cf.emailRouting.rules.list({ zone_id: zoneId, per_page: 50 }) })
+  const rules = await listRoutingRules({ cf, zoneId, domain })
   if (rules instanceof Error) return rules
-  for (const rule of rules.result) {
+  for (const rule of rules) {
     const onDomain = (rule.matchers ?? []).some((m) => m.type === 'literal' && m.value?.toLowerCase().endsWith(`@${domain}`))
     if (!onDomain || !sendsToWorker(rule.actions) || !rule.id) continue
     const ruleId = rule.id

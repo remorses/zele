@@ -34,9 +34,10 @@ import { closeDb } from './db.js'
 const require = createRequire(import.meta.url)
 const { version } = require('../package.json')
 
-// Not exposed as MCP tools: interactive auth flows, shell setup, and the
-// long-running `mail watch` (agents run it in a background shell instead).
-const MCP_EXCLUDED_COMMANDS = /^(login|logout|completions|mail watch|domain setup)\b/
+// Not exposed as MCP tools: interactive auth flows, shell setup, `domain remove`
+// (stops routing and can delete all mail), and the long-running `mail watch`
+// (agents run it in a background shell instead).
+const MCP_EXCLUDED_COMMANDS = /^(login|logout|completions|mail watch|domain setup|domain remove)\b/
 
 const cli: ZeleCli = goke('zele').option(
   '--account [account]',

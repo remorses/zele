@@ -1360,6 +1360,32 @@ export async function removeCloudflareAccount(email: string) {
   })
 }
 
+export type DomainSetupState = { status: 'running'; error?: undefined } | { status: 'failed'; error: string }
+
+/** Records a `zele domain setup` run that has not succeeded yet. Detached runs have no terminal, so status reads this. */
+export async function saveDomainSetup({ domain, state }: { domain: string; state: DomainSetupState }) {
+  const row = { status: state.status, error: state.error ?? null, updatedAt: new Date() }
+  return errore.tryAsync({
+    try: async () => {
+      getDb().insert(schema.domainSetup).values({ domain, ...row }).onConflictDoUpdate({ target: schema.domainSetup.domain, set: row }).run()
+    },
+    catch: (err) => new Error(`Failed to save setup state of ${domain}`, { cause: err }),
+  })
+}
+
+export async function clearDomainSetup(domain: string) {
+  return errore.tryAsync({
+    try: async () => {
+      getDb().delete(schema.domainSetup).where(orm.eq(schema.domainSetup.domain, domain)).run()
+    },
+    catch: (err) => new Error(`Failed to clear setup state of ${domain}`, { cause: err }),
+  })
+}
+
+export function listDomainSetups() {
+  return getDb().query.domainSetup.findMany().sync()
+}
+
 /** Stored tokens, refreshed and saved when expired. */
 export async function freshCloudflareTokens(email: string) {
   const tokens = readCloudflareTokens(email)

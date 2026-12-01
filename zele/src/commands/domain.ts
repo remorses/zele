@@ -12,7 +12,15 @@ import { z } from 'zod'
 import * as clack from '@clack/prompts'
 import { isAgent, type GokeExecutionContext } from 'goke'
 import type { ZeleCli } from '../cli-types.js'
-import { freshCloudflareTokens, listCloudflareAccounts, removeCloudflareAccount, saveCloudflareAccount } from '../auth.js'
+import {
+  clearDomainSetup,
+  freshCloudflareTokens,
+  listCloudflareAccounts,
+  listDomainSetups,
+  removeCloudflareAccount,
+  saveCloudflareAccount,
+  saveDomainSetup,
+} from '../auth.js'
 import {
   BUCKET_NAME,
   WORKER_NAME,
@@ -28,6 +36,8 @@ import {
   loginCloudflare,
   removeRouting,
   type CloudflareAccountTokens,
+  type CloudflareTokens,
+  type RoutingMode,
 } from '../cloudflare-api.js'
 import { createOutput, type Output } from '../output.js'
 import { LOGIN_TIMEOUT_MS } from '../oauth-callback-server.js'
@@ -45,28 +55,33 @@ function accountForDomain(domain: string) {
   return listCloudflareAccounts().find((a) => a.tokens.domain === domain) ?? null
 }
 
-/** Reuses the domain's saved login when it still works, else asks for a new one in the browser. */
-async function cloudflareLogin({ out, domain, ctx }: { out: Output; domain: string; ctx: GokeExecutionContext }) {
+/** The domain's saved login when it still works. */
+async function savedLogin({ out, domain }: { out: Output; domain: string }): Promise<CloudflareTokens | null> {
   const existing = accountForDomain(domain)
-  if (existing) {
-    const tokens = await freshCloudflareTokens(existing.email)
-    if (!(tokens instanceof Error)) return tokens
-    out.hint(`Saved Cloudflare login for ${domain} no longer works (${tokens.message}). Signing in again.`)
+  if (!existing) return null
+  const tokens = await freshCloudflareTokens(existing.email)
+  if (!(tokens instanceof Error)) return tokens
+  out.hint(`Saved Cloudflare login for ${domain} no longer works (${tokens.message}). Signing in again.`)
+  return null
+}
+
+/** Reruns setup in goke's daemon, which owns the browser login. Agents and non-TTY shells get the link and return. */
+async function startSetupDaemon({ out, domain, ctx }: { out: Output; domain: string; ctx: GokeExecutionContext }) {
+  const detached = isAgent || !process.stdout.isTTY
+  await ctx.daemon.start({
+    attach: !detached,
+    waitForStartup: detached,
+    startupTimeoutMs: 30_000,
+    timeoutMs: LOGIN_TIMEOUT_MS,
+  })
+  if (detached) {
+    out.hint('Domain setup is running in the background. No external process manager is needed.')
+    out.hint(`After approving in the browser, check: zele domain status ${domain}`)
   }
-  if (!ctx.daemon.isDaemon) {
-    const detached = isAgent || !process.stdout.isTTY
-    await ctx.daemon.start({
-      attach: !detached,
-      waitForStartup: detached,
-      startupTimeoutMs: 30_000,
-      timeoutMs: LOGIN_TIMEOUT_MS,
-    })
-    if (detached) {
-      out.hint('Domain setup is running in the background. No external process manager is needed.')
-      out.hint(`After approving in the browser, check: zele domain status ${domain}`)
-    }
-    return null
-  }
+}
+
+/** Browser login, run inside the daemon. */
+function browserLogin({ domain, ctx }: { domain: string; ctx: GokeExecutionContext }) {
   return loginCloudflare({
     domain,
     options: {
@@ -90,11 +105,77 @@ async function cloudflareLogin({ out, domain, ctx }: { out: Output; domain: stri
   })
 }
 
+/**
+ * Login, then the idempotent Cloudflare steps. Returns errors instead of printing them,
+ * so the caller can record a failure that a detached run cannot show.
+ */
+async function setupDomain({ out, ctx, domain, address, mode, receiveOnly, saved }: {
+  out: Output
+  ctx: GokeExecutionContext
+  domain: string
+  address: string
+  mode: RoutingMode | undefined
+  receiveOnly: boolean
+  saved: CloudflareTokens | null
+}) {
+  // Before login and every Cloudflare change, also on reruns: a saved account does not prove who owns the MX records.
+  const mailConflict = await checkMailProvider({ domain })
+  if (mailConflict instanceof Error) return mailConflict
+
+  const tokens = saved ?? (await browserLogin({ domain, ctx }))
+  if (tokens instanceof Error) return tokens
+  const cf = await createCloudflare({ accessToken: tokens.accessToken })
+
+  out.hint(`Looking up ${domain} in Cloudflare...`)
+  const zone = await findZone({ cf, domain })
+  if (zone instanceof Error) return zone
+  if (mode === 'catch-all' && domain !== zone.zoneName) {
+    return new Error(`--catch-all only works on the zone apex ${zone.zoneName}. Subdomains receive only --address: zele domain setup ${domain} --address hello`)
+  }
+
+  // Save the login now, so a later failing step can be retried without a new consent.
+  const previous = accountForDomain(domain)
+  if (previous && previous.email !== address) {
+    const removed = await removeCloudflareAccount(previous.email)
+    if (removed instanceof Error) return removed
+  }
+  const stored: CloudflareAccountTokens = { ...tokens, domain, accountId: zone.accountId, zoneId: zone.zoneId, zoneName: zone.zoneName }
+  const savedAccount = await saveCloudflareAccount({ email: address, tokens: stored })
+  if (savedAccount instanceof Error) return savedAccount
+
+  out.hint(`Checking R2 bucket ${BUCKET_NAME}...`)
+  const bucket = await ensureBucket({ cf, accountId: zone.accountId, domain })
+  if (bucket instanceof Error) return bucket
+
+  out.hint(`Deploying Worker ${WORKER_NAME}...`)
+  const worker = await ensureWorker({ cf, accountId: zone.accountId, domain })
+  if (worker instanceof Error) return worker
+
+  out.hint('Setting up Email Sending...')
+  const sending = receiveOnly ? 'skipped' : await ensureSending({ cf, zoneId: zone.zoneId, domain })
+  if (sending instanceof Error) return sending
+
+  out.hint('Setting up Email Routing...')
+  const routing = await ensureRouting({ cf, zoneId: zone.zoneId, zoneName: zone.zoneName, domain, mode, address })
+  if (routing instanceof Error) return routing
+
+  return {
+    domain,
+    account: address,
+    zone: zone.zoneName,
+    bucket: `${BUCKET_NAME} (${bucket})`,
+    worker: `${WORKER_NAME} (${worker})`,
+    sending,
+    receiving: routing.mode === 'catch-all' ? `every address @${domain} (${routing.step})` : `only ${address} (${routing.step})`,
+  }
+}
+
 export function registerDomainCommands(cli: ZeleCli) {
   cli
-    .command('domain setup <domain>', 'Self-host custom-domain mail in your Cloudflare account with OAuth. Creates Email Routing, Email Sending, R2 storage and a receive-only Worker. No zele.sh mail proxy. Run again to update the Worker, keeping your routing flags. Requires Cloudflare DNS and R2. Stops before any change when the domain receives mail through another provider (MX records); use a subdomain then. Catch-all defaults to on at the zone apex; subdomains use only `--address`. In agent or non-TTY shells, OAuth setup returns the browser link and continues in a background daemon for up to 10 minutes. No external process manager is needed. Check completion with `zele domain status <domain>`')
+    .command('domain setup <domain>', 'Self-host custom-domain mail in your Cloudflare account with OAuth. Creates Email Routing, Email Sending, R2 storage and a receive-only Worker. No zele.sh mail proxy. Run again to update the Worker; reruns keep the current routing mode. Requires Cloudflare DNS and R2. Stops before any change when the domain receives mail through another provider (MX records); use a subdomain then. Catch-all defaults to on at the zone apex; subdomains use only `--address`. In agent or non-TTY shells, OAuth setup returns the browser link and continues in a background daemon for up to 10 minutes. No external process manager is needed. Check completion, or the error of a failed run, with `zele domain status <domain>`')
     .section('Domains')
     .option('--address <address>', z.string().optional().describe(`Default From address for one domain-wide mailbox; local name or full address (first setup: ${DEFAULT_LOCAL_PART}, reruns keep the saved address)`))
+    .option('--catch-all', 'Route every address at the zone apex to zele. Needed only to switch back from address-only routing')
     .option('--no-catch-all', 'Use address-only routing for `--address`; disable zele\'s apex catch-all, leaving other literal rules unchanged')
     .option('--receive-only', 'Skip Email Sending onboarding, not sending permissions or existing setup. Workers Free sends only to verified addresses')
     .example('zele domain setup example.com')
@@ -104,71 +185,43 @@ export function registerDomainCommands(cli: ZeleCli) {
     .action(async (domainArg, options, ctx) => {
       const out: Output = createOutput(ctx)
       const domain = normalizeDomain(out, domainArg)
+      if (options.catchAll && options.noCatchAll) out.fail(new Error('Pass either --catch-all or --no-catch-all, not both.'))
+      const mode: RoutingMode | undefined = options.catchAll ? 'catch-all' : options.noCatchAll ? 'address' : undefined
       const local = (options.address ?? accountForDomain(domain)?.email ?? DEFAULT_LOCAL_PART).trim()
       const address = (local.includes('@') ? local : `${local}@${domain}`).toLowerCase()
       if (!z.email().safeParse(address).success || !address.endsWith(`@${domain}`)) {
         out.fail(new Error(`--address must be a valid email address on ${domain}. Run: zele domain setup ${domain} --address hello`))
       }
 
-      // Before login and every Cloudflare change, also on reruns: a saved account does not prove who owns the MX records.
-      const mailConflict = await checkMailProvider({ domain })
-      if (mailConflict instanceof Error) out.fail(mailConflict)
-
-      const tokens = await cloudflareLogin({ out, domain, ctx })
-      if (tokens instanceof Error) out.fail(tokens)
-      if (tokens === null) return
-      const cf = await createCloudflare({ accessToken: tokens.accessToken })
-
-      out.hint(`Looking up ${domain} in Cloudflare...`)
-      const zone = await findZone({ cf, domain })
-      if (zone instanceof Error) out.fail(zone)
-
-      // Save the login now, so a later failing step can be retried without a new consent.
-      const previous = accountForDomain(domain)
-      if (previous && previous.email !== address) {
-        const removed = await removeCloudflareAccount(previous.email)
-        if (removed instanceof Error) out.fail(removed)
+      const saved = await savedLogin({ out, domain })
+      if (!saved && !ctx.daemon.isDaemon) {
+        // Fail before the browser login, not only inside the daemon.
+        const mailConflict = await checkMailProvider({ domain })
+        if (mailConflict instanceof Error) out.fail(mailConflict)
+        await startSetupDaemon({ out, domain, ctx })
+        return
       }
-      const stored: CloudflareAccountTokens = { ...tokens, domain, accountId: zone.accountId, zoneId: zone.zoneId, zoneName: zone.zoneName }
-      const saved = await saveCloudflareAccount({ email: address, tokens: stored })
-      if (saved instanceof Error) out.fail(saved)
 
-      out.hint(`Checking R2 bucket ${BUCKET_NAME}...`)
-      const bucket = await ensureBucket({ cf, accountId: zone.accountId, domain })
-      if (bucket instanceof Error) out.fail(bucket)
+      const running = await saveDomainSetup({ domain, state: { status: 'running' } })
+      if (running instanceof Error) out.fail(running)
+      const result = await setupDomain({ out, ctx, domain, address, mode, receiveOnly: Boolean(options.receiveOnly), saved })
+      if (result instanceof Error) {
+        const recorded = await saveDomainSetup({ domain, state: { status: 'failed', error: result.message } })
+        if (recorded instanceof Error) out.hint(recorded.message)
+        out.fail(result)
+      }
+      const cleared = await clearDomainSetup(domain)
+      if (cleared instanceof Error) out.hint(cleared.message)
 
-      out.hint(`Deploying Worker ${WORKER_NAME}...`)
-      const worker = await ensureWorker({ cf, accountId: zone.accountId, domain })
-      if (worker instanceof Error) out.fail(worker)
-
-      out.hint('Setting up Email Sending...')
-      const sending = options.receiveOnly ? 'skipped' : await ensureSending({ cf, zoneId: zone.zoneId, domain })
-      if (sending instanceof Error) out.fail(sending)
-
-      out.hint('Setting up Email Routing...')
-      // Email Routing has one catch-all per zone, on the apex. Subdomains get an address rule.
-      const catchAll = !options.noCatchAll && domain === zone.zoneName
-      if (!options.noCatchAll && !catchAll) out.hint(`Catch-all only works on ${zone.zoneName}, so ${domain} receives only ${address}.`)
-      const routing = await ensureRouting({ cf, zoneId: zone.zoneId, zoneName: zone.zoneName, domain, catchAll, address })
-      if (routing instanceof Error) out.fail(routing)
-
-      out.printYaml({
-        domain,
-        account: address,
-        zone: zone.zoneName,
-        bucket: `${BUCKET_NAME} (${bucket})`,
-        worker: `${WORKER_NAME} (${worker})`,
-        sending,
-        receiving: catchAll ? `every address @${domain} (${routing})` : `only ${address} (${routing})`,
-      })
+      out.printYaml(result)
       out.success(`${address} is ready`)
       out.hint(`List mail: zele mail list --account ${address}`)
       out.hint(`Send: zele mail send --account ${address} --to someone@example.com --subject Hi --body Hello`)
-      if (sending === 'created') out.hint(`Sending DNS records can take a few minutes. Check: zele domain status ${domain}`)
+      if (result.sending === 'created') out.hint(`Sending DNS records can take a few minutes. Check: zele domain status ${domain}`)
     })
 
   cli
-    .command('domain status [domain]', 'Check live Cloudflare Worker version, Email Sending and Email Routing for domains connected on this machine. Omit the domain to check all. Exits 1 while setup runs or when no matching local account exists')
+    .command('domain status [domain]', 'Check live Cloudflare Worker version, Email Sending and Email Routing for domains connected on this machine, and the error of a failed setup. Omit the domain to check all. Exits 1 while setup runs, after a failed or unfinished setup, when receiving does not work, or when no matching local account exists')
     .section('Domains')
     .example('zele domain status')
     .example('zele domain status example.com')
@@ -180,24 +233,42 @@ export function registerDomainCommands(cli: ZeleCli) {
         out.hint('Approve the Cloudflare browser request, then run this status command again.')
         out.exit(1)
       }
+      const setups = listDomainSetups().filter((s) => !domain || s.domain === domain)
       const accounts = listCloudflareAccounts().filter((a) => !domain || a.tokens.domain === domain)
-      if (accounts.length === 0) {
+      if (accounts.length === 0 && setups.length === 0) {
         out.hint(domain ? `${domain} is not set up on this machine. Run: zele domain setup ${domain}` : 'No custom domains. Run: zele domain setup <domain>')
         out.exit(1)
       }
-      const reports: Array<{ domain: string; account: string; worker: string; sending: string; receiving: string; mailboxes: string[] }> = []
+      const lastSetup = (d: string) => {
+        const setup = setups.find((s) => s.domain === d)
+        if (!setup) return {}
+        out.hint(`Run setup again: zele domain setup ${d}`)
+        return { last_setup: setup.status === 'failed' ? `failed: ${setup.error}` : 'stopped before it finished (browser approval timed out or the process was killed)' }
+      }
+      const reports: Record<string, unknown>[] = []
+      let healthy = setups.length === 0
+      for (const setup of setups) {
+        if (!accounts.some((a) => a.tokens.domain === setup.domain)) reports.push({ domain: setup.domain, ...lastSetup(setup.domain) })
+      }
       for (const account of accounts) {
         const tokens = await freshCloudflareTokens(account.email)
         if (tokens instanceof Error) out.fail(tokens)
         const cf = await createCloudflare({ accessToken: tokens.accessToken })
         const status = await domainStatus({ cf, accountId: tokens.accountId, zoneId: tokens.zoneId, zoneName: tokens.zoneName ?? tokens.domain, domain: tokens.domain, address: account.email })
         if (status instanceof Error) out.fail(status)
-        reports.push({ domain: tokens.domain, account: account.email, ...status })
-        if (status.worker !== 'missing' && !status.worker.includes('up to date')) out.hint(`Update the Worker: zele domain setup ${tokens.domain}`)
-        if (status.worker === 'missing' || status.receiving.startsWith('off') || status.sending.startsWith('off')) out.hint(`Repair: zele domain setup ${tokens.domain}`)
+        reports.push({ domain: tokens.domain, account: account.email, ...status, ...lastSetup(tokens.domain) })
+        const broken = status.worker === 'missing' || status.receiving.startsWith('off')
+        if (broken) healthy = false
+        // Setup reruns keep the routing mode, but onboard Email Sending unless --receive-only.
+        const setup = `zele domain setup ${tokens.domain}`
+        const receiveOnly = !broken && status.sending.startsWith('off')
+        if (status.worker !== 'missing' && !status.worker.includes('up to date')) out.hint(`Update the Worker: ${setup}${receiveOnly ? ' --receive-only' : ''}`)
+        if (broken) out.hint(`Repair: ${setup}`)
+        if (receiveOnly) out.hint(`Sending is off. Turn it on with: ${setup}`)
       }
       if (reports.length === 1) out.printYaml(reports[0])
       else out.printList(reports, { summary: `${reports.length} domains` })
+      if (!healthy) out.exit(1)
     })
 
   cli
@@ -245,6 +316,8 @@ export function registerDomainCommands(cli: ZeleCli) {
       if (deleted instanceof Error) out.fail(deleted)
       const removed = await removeCloudflareAccount(account.email)
       if (removed instanceof Error) out.fail(removed)
+      const cleared = await clearDomainSetup(domain)
+      if (cleared instanceof Error) out.fail(cleared)
       out.printYaml({ domain, routing_rules_removed: rules, messages_deleted: deleted })
       out.success(`Removed ${domain}`)
       out.hint('The Worker, the bucket, Email Sending and the MX records stay. Remove them in the Cloudflare dashboard if no other domain uses them.')

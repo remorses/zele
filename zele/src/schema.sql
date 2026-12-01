@@ -83,6 +83,13 @@ CREATE TABLE IF NOT EXISTS "SyncState" (
     PRIMARY KEY ("email", "appId", "key"),
     CONSTRAINT "SyncState_email_appId_fkey" FOREIGN KEY ("email", "appId") REFERENCES "Account" ("email", "appId") ON DELETE CASCADE ON UPDATE CASCADE
 );
+-- Last unfinished or failed `zele domain setup` per domain, so `domain status` can report detached runs. Deleted on success.
+CREATE TABLE IF NOT EXISTS "DomainSetup" (
+    "domain" TEXT NOT NULL PRIMARY KEY,
+    "status" TEXT NOT NULL,
+    "error" TEXT,
+    "updatedAt" DATETIME NOT NULL
+);
 CREATE UNIQUE INDEX "Thread_email_appId_threadId_key" ON "Thread"("email", "appId", "threadId");
 -- zele.sh owner sessions, one per server URL. Inbox accounts point here via tokens.apiUrl.
 CREATE TABLE IF NOT EXISTS "ZeleShSession" (
