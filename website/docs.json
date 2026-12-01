@@ -8,6 +8,13 @@
     "dark": "#7dd3fc"
   },
   "favicon": "/favicon.svg",
+  "navbar": {
+    "primary": {
+      "type": "button",
+      "label": "GitHub",
+      "href": "https://github.com/remorses/zele"
+    }
+  },
   "knownPaths": ["/api/*"],
   "decorativeLines": "none",
   "layout": {
