@@ -240,6 +240,12 @@ export class CloudflareConflictError extends errore.createTaggedError({
   message: '$resource already exists in your Cloudflare account and was not created by zele. $hint',
 }) {}
 
+/** The exact host already receives mail elsewhere. Email Routing would replace its MX records and cut that mail off. */
+export class MailProviderMxError extends errore.createTaggedError({
+  name: 'MailProviderMxError',
+  message: '$domain already receives mail through another provider (MX: $hosts). Setup stopped before changing anything, because Cloudflare Email Routing would replace these MX records. Keep your existing mail and set up a subdomain with no MX records instead: zele domain setup $subdomain',
+}) {}
+
 /** The deployed zele-domain-mail Worker is newer than this zele, so setup must not downgrade it. */
 export class WorkerNewerError extends errore.createTaggedError({
   name: 'WorkerNewerError',

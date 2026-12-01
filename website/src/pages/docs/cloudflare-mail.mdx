@@ -29,7 +29,7 @@ In **agent or non-interactive shells**, setup returns the authorization link and
 
 Your domain must use an **active Cloudflare DNS zone**. Enable R2 in the Cloudflare dashboard first. R2 activation needs a payment method, even if your usage fits its free allowance.
 
-**Check existing mail delivery first.** Email Routing needs Cloudflare MX records. Existing MX records for another mail provider can block setup. Use a subdomain to keep your main mailbox unchanged:
+**Check existing mail delivery first.** Email Routing needs Cloudflare MX records. If the domain's MX records point to another mail provider, setup stops before it changes anything. Use a subdomain with no MX records to keep your main mailbox unchanged:
 
 ```bash
 zele domain setup mail.example.com --address support

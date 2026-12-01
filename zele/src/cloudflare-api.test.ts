@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { WORKER_JS, decodeKeyIndex, encodeKeyIndex, parseObjectKey, parseThreadId, rawHeaderGetter, stampTime } from './cloudflare-api.js'
+import { WORKER_JS, decodeKeyIndex, encodeKeyIndex, mailProviderConflict, parseObjectKey, parseThreadId, rawHeaderGetter, stampTime } from './cloudflare-api.js'
 
 // The Worker and the CLI must write the same key index, or list output differs by folder.
 async function runWorker({ to, headers }: { to: string; headers: Record<string, string> }) {
@@ -75,4 +75,24 @@ test('thread IDs', () => {
   `)
   expect(parseThreadId('drafts:8203871234618-491ced87')).toBe(null)
   expect(parseThreadId('INBOX:123')).toBe(null)
+})
+
+// Email Routing replaces the MX records of the host it is enabled on, so setup must stop first.
+test('setup refuses a host that receives mail through another provider', () => {
+  const google = [{ exchange: 'aspmx.l.google.com', priority: 1 }, { exchange: 'ALT1.ASPMX.L.GOOGLE.COM.', priority: 5 }]
+  expect(mailProviderConflict({ domain: 'example.com', records: google })?.message).toMatchInlineSnapshot(`"example.com already receives mail through another provider (MX: aspmx.l.google.com, alt1.aspmx.l.google.com). Setup stopped before changing anything, because Cloudflare Email Routing would replace these MX records. Keep your existing mail and set up a subdomain with no MX records instead: zele domain setup mail.example.com"`)
+  expect(mailProviderConflict({ domain: 'mail.example.com', records: google })?.message).toMatchInlineSnapshot(`"mail.example.com already receives mail through another provider (MX: aspmx.l.google.com, alt1.aspmx.l.google.com). Setup stopped before changing anything, because Cloudflare Email Routing would replace these MX records. Keep your existing mail and set up a subdomain with no MX records instead: zele domain setup inbox.example.com"`)
+  // Mixed records still route part of the mail to the other provider.
+  const mixed = [{ exchange: 'route1.mx.cloudflare.net', priority: 1 }, { exchange: 'mx.zoho.eu', priority: 10 }]
+  expect(mailProviderConflict({ domain: 'support.example.com', records: mixed })?.message).toMatchInlineSnapshot(`"support.example.com already receives mail through another provider (MX: mx.zoho.eu). Setup stopped before changing anything, because Cloudflare Email Routing would replace these MX records. Keep your existing mail and set up a subdomain with no MX records instead: zele domain setup mail.support.example.com"`)
+  // Cloudflare Email Security is another provider, not Email Routing.
+  const emailSecurity = [{ exchange: 'mxa.global.inbound.cf-emailsecurity.net', priority: 10 }]
+  expect(mailProviderConflict({ domain: 'example.com', records: emailSecurity })).not.toBe(null)
+
+  // Email Routing MX records: rerun or another routing user. ensureRouting checks rule ownership.
+  const routing = [{ exchange: 'amir.mx.cloudflare.net', priority: 13 }, { exchange: 'linda.mx.cloudflare.net.', priority: 86 }]
+  expect(mailProviderConflict({ domain: 'example.com', records: routing })).toBe(null)
+  // No MX, or a null MX ("0 ."), means the host receives no mail.
+  expect(mailProviderConflict({ domain: 'example.com', records: [] })).toBe(null)
+  expect(mailProviderConflict({ domain: 'example.com', records: [{ exchange: '', priority: 0 }] })).toBe(null)
 })

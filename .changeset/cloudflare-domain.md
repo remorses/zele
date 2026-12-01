@@ -14,6 +14,7 @@ zele mail send --account hello@example.com --to bob@example.org --subject Hi --b
 - Send from any address on the domain with `--from`. Replies go out from the address the mail was sent to.
 - Run setup again to update the Worker after a zele upgrade, or to add the same domain on another machine with a separate OAuth grant. Keep your intended `--no-catch-all` and `--receive-only` flags on reruns. Setup refuses a foreign Worker or nonempty unmarked bucket and never downgrades a newer Worker.
 - `zele domain status` shows the Worker version, sending and receiving. `zele domain list` and `zele domain remove` manage domains.
+- Setup never replaces another mail provider's MX records. Before login and before any Cloudflare change, it looks up the domain's MX records in public DNS. If they point to another provider (for example Google Workspace), it stops and suggests a subdomain, such as `zele domain setup mail.example.com`. Reruns check again. Email Routing MX records do not stop setup.
 - Errors explain the fix, for example a domain that is not in Cloudflare, R2 that is not enabled, or a plan that only sends to verified addresses.
 
 Custom-domain accounts support list, read, search, send, reply, forward, archive, trash, attachments and watch. Unread, stars, spam, drafts and labels are not available.

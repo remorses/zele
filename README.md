@@ -191,7 +191,7 @@ Setup signs in to Cloudflare in the browser (OAuth, no API token to copy), then 
 
 **No lock-in to zele.** You own the Worker, R2 bucket, and domain routing. Mail is stored as raw MIME messages that you can download as `.eml` files and import into another mail tool. You can change your domain's routing to another provider. OAuth credentials stay on your computer, and you can revoke zele's access in Cloudflare. Review the [open-source code](https://github.com/remorses/zele) before granting access. The setup command explains this before showing the OAuth link.
 
-**Requirements:** an active Cloudflare DNS zone, R2 enabled in the dashboard, and Workers Paid to send to arbitrary recipients. Workers Free sends only to verified addresses. Existing MX records can conflict with Email Routing. Use a subdomain if your main domain already receives mail elsewhere.
+**Requirements:** an active Cloudflare DNS zone, R2 enabled in the dashboard, and Workers Paid to send to arbitrary recipients. Workers Free sends only to verified addresses. If the domain's MX records point to another mail provider (for example Google Workspace), setup stops before it changes anything, so your existing mail keeps working. Use a subdomain with no MX records instead, for example `zele domain setup mail.example.com`.
 
 Each domain has **one account** with a combined mailbox. The default From address is `hello@<domain>`; `--address tommy` changes it. Catch-all is the default at the zone apex. Subdomains receive only `--address`. Use `--no-catch-all` to select address-only routing at the apex. Existing literal routing rules still take precedence.
 

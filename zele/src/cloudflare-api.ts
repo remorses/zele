@@ -12,6 +12,7 @@
 // another machine or after a zele update only changes what is missing or outdated.
 // Mail never lives locally: the R2 bucket is the mailbox, sqlite only keeps tokens.
 
+import dns from 'node:dns'
 import type Cloudflare from 'cloudflare'
 import * as errore from 'errore'
 import {
@@ -21,6 +22,7 @@ import {
   CloudflareConflictError,
   DomainNotActiveError,
   DomainNotOnCloudflareError,
+  MailProviderMxError,
   WorkerNewerError,
 } from './api-utils.js'
 import { createPkce, waitForOAuthCode, type BrowserAuthOptions, type LoopbackRedirect } from './oauth-callback-server.js'
@@ -261,6 +263,40 @@ function cfFind<T>({ action, domain, run }: { action: string; domain: string; ru
 // ---------------------------------------------------------------------------
 // Setup steps. Each one is idempotent and reports what it did.
 // ---------------------------------------------------------------------------
+
+/** MX hosts of Cloudflare Email Routing, e.g. route1.mx.cloudflare.net or amir.mx.cloudflare.net. */
+const EMAIL_ROUTING_MX_SUFFIX = '.mx.cloudflare.net'
+const DNS_TIMEOUT_MS = 5_000
+const DNS_TRIES = 2
+/** The host has no MX records. Node reports ENODATA, Bun ENOTFOUND for the same answer. */
+const NO_MX_CODES = new Set(['ENODATA', 'ENOTFOUND'])
+
+/**
+ * Email Routing replaces the MX records of the exact host it is enabled on, so an MX that points
+ * elsewhere is a mailbox setup would cut off. Email Routing MX records only say that Cloudflare
+ * already routes the host, not that zele owns it: ensureRouting checks who owns the rules.
+ * A null MX ("0 .") receives no mail.
+ */
+export function mailProviderConflict({ domain, records }: { domain: string; records: Array<{ exchange: string; priority: number }> }): MailProviderMxError | null {
+  const hosts = [...records]
+    .sort((a, b) => a.priority - b.priority)
+    .map((r) => r.exchange.toLowerCase().replace(/\.$/, ''))
+    .filter((host) => host !== '' && !host.endsWith(EMAIL_ROUTING_MX_SUFFIX))
+  if (hosts.length === 0) return null
+  const subdomain = domain.startsWith('mail.') ? `inbox.${domain.slice('mail.'.length)}` : `mail.${domain}`
+  return new MailProviderMxError({ domain, hosts: [...new Set(hosts)].join(', '), subdomain })
+}
+
+/** Public DNS lookup, so setup can stop before login and needs no DNS permission in the OAuth grant. */
+export async function checkMailProvider({ domain }: { domain: string }): Promise<MailProviderMxError | ApiError | null> {
+  const resolver = new dns.promises.Resolver({ timeout: DNS_TIMEOUT_MS, tries: DNS_TRIES })
+  const records = await resolver.resolveMx(domain).catch((cause: NodeJS.ErrnoException) => {
+    if (NO_MX_CODES.has(cause.code ?? '')) return []
+    return new ApiError({ reason: `MX lookup for ${domain} failed (${cause.code ?? String(cause)}). Check your network, then run: zele domain setup ${domain}`, cause })
+  })
+  if (records instanceof Error) return records
+  return mailProviderConflict({ domain, records })
+}
 
 export interface ZoneInfo {
   zoneId: string

@@ -3,6 +3,7 @@
 //   zele domain setup example.com ──► Cloudflare OAuth (once per domain)
 //        ──► find zone ──► R2 bucket ──► zele-domain-mail Worker ──► Email Sending ──► Email Routing
 //        ──► save account hello@example.com (mail list/read/send work like any account)
+//   It first stops if the domain's MX records point to another mail provider (public DNS lookup).
 //
 // Setup is idempotent: run it again to update the Worker after a zele upgrade,
 // or on another machine to add the same domain there.
@@ -15,6 +16,7 @@ import { freshCloudflareTokens, listCloudflareAccounts, removeCloudflareAccount,
 import {
   BUCKET_NAME,
   WORKER_NAME,
+  checkMailProvider,
   createCloudflare,
   deleteDomainMail,
   domainStatus,
@@ -90,7 +92,7 @@ async function cloudflareLogin({ out, domain, ctx }: { out: Output; domain: stri
 
 export function registerDomainCommands(cli: ZeleCli) {
   cli
-    .command('domain setup <domain>', 'Self-host custom-domain mail in your Cloudflare account with OAuth. Creates Email Routing, Email Sending, R2 storage and a receive-only Worker. No zele.sh mail proxy. Run again to update the Worker, keeping your routing flags. Requires Cloudflare DNS and R2. Catch-all defaults to on at the zone apex; subdomains use only `--address`. In agent or non-TTY shells, OAuth setup returns the browser link and continues in a background daemon for up to 10 minutes. No external process manager is needed. Check completion with `zele domain status <domain>`')
+    .command('domain setup <domain>', 'Self-host custom-domain mail in your Cloudflare account with OAuth. Creates Email Routing, Email Sending, R2 storage and a receive-only Worker. No zele.sh mail proxy. Run again to update the Worker, keeping your routing flags. Requires Cloudflare DNS and R2. Stops before any change when the domain receives mail through another provider (MX records); use a subdomain then. Catch-all defaults to on at the zone apex; subdomains use only `--address`. In agent or non-TTY shells, OAuth setup returns the browser link and continues in a background daemon for up to 10 minutes. No external process manager is needed. Check completion with `zele domain status <domain>`')
     .section('Domains')
     .option('--address <address>', z.string().optional().describe(`Default From address for one domain-wide mailbox; local name or full address (first setup: ${DEFAULT_LOCAL_PART}, reruns keep the saved address)`))
     .option('--no-catch-all', 'Use address-only routing for `--address`; disable zele\'s apex catch-all, leaving other literal rules unchanged')
@@ -107,6 +109,10 @@ export function registerDomainCommands(cli: ZeleCli) {
       if (!z.email().safeParse(address).success || !address.endsWith(`@${domain}`)) {
         out.fail(new Error(`--address must be a valid email address on ${domain}. Run: zele domain setup ${domain} --address hello`))
       }
+
+      // Before login and every Cloudflare change, also on reruns: a saved account does not prove who owns the MX records.
+      const mailConflict = await checkMailProvider({ domain })
+      if (mailConflict instanceof Error) out.fail(mailConflict)
 
       const tokens = await cloudflareLogin({ out, domain, ctx })
       if (tokens instanceof Error) out.fail(tokens)
