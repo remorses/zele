@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.14.0
+
+1. **Mail on your own domain, self-hosted in your Cloudflare account** — `zele domain setup` signs in with Cloudflare OAuth in the browser, then creates Email Sending, Email Routing, an R2 bucket and a small receive-only Worker in **your** account. zele servers are never in the mail path, and messages are stored as raw MIME you own:
+
+   ```bash
+   zele domain setup example.com                  # hello@example.com, catch-all at the zone apex
+   zele mail list --account example.com           # every address on the domain
+   zele mail list --account alice@example.com     # only alice's mailbox
+   zele mail send --account hello@example.com --to bob@example.org --subject Hi --body Hello
+   ```
+
+   - **One mailbox per address.** Mail is filed under the SMTP envelope recipient, so catch-all aliases get their own mailbox. Replies and forwards go out as the message's mailbox, never from the sender-controlled To header.
+   - List, read, search, send, reply, forward, archive, trash, attachments and `mail watch` work. Filters support `from:`, `to:`, `subject:`, `deliveredto:` and plain words. Unread, stars, spam, drafts and labels are not available.
+   - **Safe for existing mail.** Setup stops before any change when the domain's MX records point to another provider (for example Google Workspace) and suggests a subdomain such as `zele domain setup mail.example.com`. It never replaces a catch-all or address rule that sends mail elsewhere, a foreign Worker or a nonempty foreign bucket.
+   - Routing: catch-all is the default at the zone apex; subdomains use an address rule. `--no-catch-all --address tommy` selects address-only routing and `--catch-all` switches back. `--receive-only` skips Email Sending.
+   - **Run setup again** after a zele upgrade to update the Worker. Reruns keep the current routing mode. On another machine, run setup again for its own OAuth grant.
+   - In agent and non-interactive shells setup prints the authorization link and continues in the background. `zele domain status example.com` shows the Worker version, sending, receiving, mailboxes and the error of a failed setup, and exits 1 until everything works.
+   - `zele domain list` and `zele domain remove example.com --force` (add `--delete-mail` to delete its stored mail) manage domains. `domain remove` is not exposed as an MCP tool.
+   - Requirements: an active Cloudflare DNS zone and R2. Workers Free sends only to verified addresses; Workers Paid sends to anyone.
+
+2. **New `zele login icloud`** — connect iCloud Mail and Calendar with your email and an app-specific password from https://account.apple.com/. Login checks IMAP, SMTP and CalDAV before saving the account:
+
+   ```bash
+   zele login icloud
+   zele login icloud --email you@icloud.com --password xxxx-xxxx-xxxx-xxxx
+   ```
+
+   Use the existing `zele cal` commands for iCloud calendars; CalDAV discovers calendar URLs automatically. With several calendars, pick one with `--calendar` or read them all with `cal events --all`. Updates keep recurrence rules, alarms and exceptions. Expanded occurrences have distinct IDs and a `series_id`; single-occurrence writes fail safely instead of changing the whole series. When two providers share an email address, select the exact `email#appId` ID from `zele whoami` with `--account`.
+
+3. **No more ambiguous duplicate sends** — when a lost response or a server error leaves acceptance unknown, Gmail, SMTP and custom-domain sends report `SendUncertainError` instead of a plain failure, and never retry the send. Gmail sends are submitted once, including quota failures, and the Google auth library can no longer replay a send after `403 backendError`. A send that the server accepted stays successful even when local cache updates, Sent copies or draft cleanup fail; those print warnings that say not to resend. Rejected SMTP recipients are reported.
+
+4. **`mail watch` and IMAP commands survive socket errors** — asynchronous connection errors such as `EADDRNOTAVAIL` are logged and the connection is closed and retried, instead of crashing the process.
+
 ## 0.13.1
 
 1. **Safer calendar guest updates with zele's own Google client** — `cal respond` now sends only your own answer, and `cal update --add-attendees` / `--remove-attendees` refuse to save if someone else changed the event in the meantime. Before, a guest that another editor removed at the same moment could be added back and emailed.
