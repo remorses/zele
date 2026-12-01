@@ -193,8 +193,14 @@ function senders(addresses: Address[] | undefined) {
     .map((m) => ({ name: m.name || undefined, email: m.address }))
 }
 
+/** Index fields parseRawMessage needs. zele.sh messages and Cloudflare R2 objects both provide them. */
+export type RawMessageMeta = Pick<
+  ZeleShMessage,
+  'messageId' | 'receivedAt' | 'fromEmail' | 'fromName' | 'subject' | 'snippet' | 'messageIdHeader' | 'folder' | 'unread' | 'starred'
+>
+
 /** Parses raw MIME into zele's ParsedMessage. Attachment ids are part indexes. */
-export async function parseRawMessage({ raw, meta }: { raw: string; meta: ZeleShMessage }): Promise<ParsedMessage> {
+export async function parseRawMessage({ raw, meta }: { raw: string | ArrayBuffer; meta: RawMessageMeta }): Promise<ParsedMessage> {
   const email = await PostalMime.parse(raw)
   const header = (key: string) => email.headers.find((h) => h.key === key)?.value
   const authHeader = header('authentication-results')
@@ -232,7 +238,7 @@ export async function parseRawMessage({ raw, meta }: { raw: string; meta: ZeleSh
   }
 }
 
-function labelIds(m: ZeleShMessage): string[] {
+function labelIds(m: Pick<ZeleShMessage, 'folder' | 'unread' | 'starred'>): string[] {
   return [
     m.folder === 'inbox' ? 'INBOX' : m.folder === 'trash' ? 'TRASH' : m.folder === 'spam' ? 'SPAM' : null,
     m.unread ? 'UNREAD' : null,

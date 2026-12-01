@@ -26,6 +26,7 @@ import * as errore from 'errore'
 import {
   AccountRequiredError,
   AuthError,
+  CloudflareAuthError,
   GoogleTokenError,
   isNotFoundError,
   mapConcurrent,
@@ -37,6 +38,8 @@ import {
 import { isGmailId } from './gmail-link.js'
 import { ImapSmtpClient, imapTlsOptions, tlsSocketOptions } from './imap-smtp-client.js'
 import { DEFAULT_ZELE_API_URL, ZeleShApi, ZeleShClient, resolveZeleApiUrl } from './zele-sh-client.js'
+import { CloudflareMailClient, type CloudflareAccess } from './cloudflare-client.js'
+import { createCloudflare, refreshCloudflareTokens, tokensExpired, type CloudflareAccountTokens } from './cloudflare-api.js'
 import {
   createPkce,
   exchangeZeleShGoogleCode,
@@ -60,10 +63,11 @@ import {
 // Account types
 // ---------------------------------------------------------------------------
 
-export type AccountType = 'google' | 'imap_smtp' | 'zele_sh'
+export type AccountType = 'google' | 'imap_smtp' | 'zele_sh' | 'cloudflare'
 
 export const IMAP_SMTP_APP_ID = 'imap_smtp' as const
 export const ZELE_SH_APP_ID = 'zele_sh' as const
+export const CLOUDFLARE_APP_ID = 'cloudflare' as const
 
 /** Stored in the `tokens` column for zele_sh accounts. The bearer token lives in ZeleShSession. */
 export interface ZeleShAccountTokens {
@@ -100,7 +104,7 @@ export interface ImapSmtpCredentials {
 }
 
 /** Capabilities an account can have. */
-export type AccountCapability = 'gmail' | 'calendar' | 'smtp' | 'imap' | 'receive'
+export type AccountCapability = 'gmail' | 'calendar' | 'smtp' | 'imap' | 'receive' | 'send'
 
 export function parseCapabilities(raw: string): AccountCapability[] {
   if (!raw) return []
@@ -809,7 +813,7 @@ export interface ClientEntry {
   appId: string
   accountType: AccountType
   capabilities: AccountCapability[]
-  client: GmailClient | ImapSmtpClient | ZeleShClient
+  client: GmailClient | ImapSmtpClient | ZeleShClient | CloudflareMailClient
 }
 
 /**
@@ -843,6 +847,16 @@ export async function getClients(
           accountType: 'zele_sh',
           capabilities: account.capabilities,
           client: new ZeleShClient({ account, loadApi: () => loadZeleShApi(account) }),
+        }
+      }
+
+      if (account.accountType === 'cloudflare') {
+        return {
+          email: account.email,
+          appId: account.appId,
+          accountType: 'cloudflare',
+          capabilities: account.capabilities,
+          client: new CloudflareMailClient({ account, loadAccess: () => loadCloudflareAccess(account) }),
         }
       }
 
@@ -1077,6 +1091,10 @@ export async function getAuthStatuses(): Promise<AuthStatus[]> {
         expiresAt: tokens.expiry_date ? new Date(tokens.expiry_date) : undefined,
       }
     }
+    if (accountType === 'cloudflare') {
+      const tokens: CloudflareAccountTokens = JSON.parse(row.tokens)
+      return { email: row.email, appId: row.appId, accountType, capabilities, expiresAt: new Date(tokens.expiresAt) }
+    }
     if (accountType === 'zele_sh') {
       const { apiUrl }: ZeleShAccountTokens = JSON.parse(row.tokens)
       const session = getDb().query.zeleShSession.findFirst({ where: { apiUrl } }).sync()
@@ -1186,4 +1204,84 @@ async function loadZeleShApi(account: AccountId): Promise<ZeleShApi | AuthError 
   if (!row) return new AuthError({ email: account.email, reason: 'No account found. Run: zele login zele' })
   const { apiUrl }: ZeleShAccountTokens = JSON.parse(row.tokens)
   return zeleShApiFor(apiUrl)
+}
+
+// ---------------------------------------------------------------------------
+// Cloudflare custom-domain accounts (zele domain setup)
+// One row per domain. email is the default From address; tokens hold the OAuth
+// grant of that domain plus cached account and zone IDs.
+// ---------------------------------------------------------------------------
+
+function readCloudflareTokens(email: string): CloudflareAccountTokens | null {
+  const row = getDb().query.account.findFirst({ where: { email, appId: CLOUDFLARE_APP_ID } }).sync()
+  return row ? (JSON.parse(row.tokens) as CloudflareAccountTokens) : null
+}
+
+/** Adds or updates a custom-domain account. Idempotent. */
+export async function saveCloudflareAccount({ email, tokens }: { email: string; tokens: CloudflareAccountTokens }) {
+  const now = new Date()
+  const json = JSON.stringify(tokens)
+  return errore.tryAsync({
+    try: async () => {
+      getDb()
+        .insert(schema.account)
+        .values({
+          email,
+          appId: CLOUDFLARE_APP_ID,
+          accountType: 'cloudflare',
+          capabilities: 'receive,send',
+          accountStatus: 'active',
+          tokens: json,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({ target: [schema.account.email, schema.account.appId], set: { tokens: json, updatedAt: now } })
+        .run()
+    },
+    catch: (err) => new Error(`Failed to save account ${email}`, { cause: err }),
+  })
+}
+
+/** Custom-domain accounts on this machine. */
+export function listCloudflareAccounts(): Array<{ email: string; tokens: CloudflareAccountTokens }> {
+  const rows = getDb().query.account.findMany({ where: { appId: CLOUDFLARE_APP_ID } }).sync()
+  return rows.map((r) => ({ email: r.email, tokens: JSON.parse(r.tokens) as CloudflareAccountTokens }))
+}
+
+export async function removeCloudflareAccount(email: string) {
+  return errore.tryAsync({
+    try: async () => {
+      getDb()
+        .delete(schema.account)
+        .where(orm.and(orm.eq(schema.account.email, email), orm.eq(schema.account.appId, CLOUDFLARE_APP_ID)))
+        .run()
+    },
+    catch: (err) => new Error(`Failed to remove account ${email}`, { cause: err }),
+  })
+}
+
+/** Stored tokens, refreshed and saved when expired. */
+export async function freshCloudflareTokens(email: string) {
+  const tokens = readCloudflareTokens(email)
+  if (!tokens) return new CloudflareAuthError({ domain: email.slice(email.lastIndexOf('@') + 1), reason: 'no custom-domain account on this machine' })
+  if (!tokensExpired(tokens)) return tokens
+  const refreshed = await refreshCloudflareTokens({ refreshToken: tokens.refreshToken, domain: tokens.domain })
+  if (refreshed instanceof Error) {
+    // Cloudflare rotates refresh tokens. Another zele process may have refreshed first.
+    const latest = readCloudflareTokens(email)
+    if (latest && !tokensExpired(latest)) return latest
+    return refreshed
+  }
+  const next: CloudflareAccountTokens = { ...tokens, ...refreshed }
+  const saved = await saveCloudflareAccount({ email, tokens: next })
+  if (saved instanceof Error) console.warn(`Failed to save refreshed Cloudflare token for ${email}: ${saved.message}`)
+  return next
+}
+
+async function loadCloudflareAccess(account: AccountId) {
+  const tokens = await freshCloudflareTokens(account.email)
+  if (tokens instanceof Error) return tokens
+  const cf = await createCloudflare({ accessToken: tokens.accessToken })
+  const access: CloudflareAccess = { cf, accountId: tokens.accountId, domain: tokens.domain }
+  return access
 }
