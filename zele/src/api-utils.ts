@@ -145,7 +145,7 @@ export class ApiError extends errore.createTaggedError({
 /** A lost acknowledgement is not evidence that a non-idempotent send failed. */
 export class SendUncertainError extends errore.createTaggedError({
   name: 'SendUncertainError',
-  message: 'Delivery is uncertain for $reference. The server may have accepted the message. Do not resend automatically. Check Sent and confirm delivery before deciding whether to send again.',
+  message: 'Delivery is uncertain for $reference. The server may have accepted the message. Do not resend automatically. A missing Sent copy does not prove failure, because some providers save it only after a confirmed send. Confirm delivery with the recipient or the provider sending log before deciding whether to send again.',
 }) {}
 
 /** Returned when a SQLite/Drizzle call fails. */
