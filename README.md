@@ -252,11 +252,11 @@ zele domain imap disable example.com --force  # off for the whole domain, delete
 ```
 
 > [!IMPORTANT]
-> zele runs the gateway. When a mail app reads or sends, your mail and the app password pass through it in memory. It stores nothing and the CLI never uses it. If you do not want this, do not turn it on.
+> zele runs the gateway, on Fly.io, which terminates TLS. When a mail app reads or sends, your mail and the app password pass through it. It keeps nothing afterwards, but while an app password is valid the gateway operator could read, delete and send mail for that mailbox. The CLI never uses the gateway. If you do not want this, do not turn it on, or run the gateway yourself.
 
 An app password opens **one mailbox** and can only send as its address. It cannot change your Cloudflare account. Sending keeps your Cloudflare plan rules: Workers Free sends only to verified addresses.
 
-**Limits.** There is no push yet: mail apps check for new mail on their own timer. Folders are fixed: Inbox, Sent, Drafts, Archive, Trash. The CLI does not show the read and star state that mail apps set. Read the [mail apps guide](./website/src/pages/docs/mail-apps.mdx) for per-app steps, privacy and problems. The gateway is open source, in `gateway/` of this repository; its contract with the Worker is in `docs/imap-gateway.md`.
+**Limits.** A large mailbox (tens of thousands of messages) needs Workers Paid: Workers Free allows 100,000 requests and 5 million database rows read per day, and a first sync can pass that. There is no push yet: mail apps check for new mail on their own timer. Folders are fixed: Inbox, Sent, Drafts, Archive, Trash. The CLI does not show the read and star state that mail apps set. Read the [mail apps guide](./website/src/pages/docs/mail-apps.mdx) for per-app steps, privacy and problems. The gateway is open source, in `gateway/` of this repository; its contract with the Worker is in `docs/imap-gateway.md`.
 
 ### Account management
 

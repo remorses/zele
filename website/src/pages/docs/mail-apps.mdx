@@ -114,7 +114,9 @@ The mail itself does not move. It stays in the same R2 bucket, in the same forma
 
 ## What passes through zele
 
-**With mail apps turned on, your mail and the app password pass through the zele gateway in memory** when a mail app reads or sends. The gateway writes nothing to disk and its logs contain no passwords, subjects or message text.
+**With mail apps turned on, your mail and the app password pass through the zele gateway** when a mail app reads or sends. The gateway runs on Fly.io, which terminates TLS, so Fly's network sees this traffic too. The gateway keeps nothing after a command (a large message passes through a temporary file while it uploads), and its logs contain no passwords, subjects or message text.
+
+Be clear about the trust: **while an app password is valid, the operator of the gateway could read, delete and send mail for that mailbox.** Deleting the password ends that.
 
 Without mail apps, nothing passes through zele servers, as described in [Cloudflare mail](./cloudflare-mail.mdx). The CLI never uses the gateway, also when mail apps are on.
 
@@ -127,7 +129,7 @@ If you do not want any zele server in the path, you have two choices:
 
 - **Folders are fixed:** Inbox, Sent, Drafts, Archive and Trash. A mail app cannot create or rename folders.
 - **Read and star flags** set in a mail app are shared between all your mail apps. The CLI does not show them: it treats every stored message as read.
-- **Moves are shared.** A message you archive in a mail app shows in `zele mail list --folder archive`. A message you archive with the CLI disappears from the mail app's inbox within 15 minutes.
+- **Moves are shared.** A message you archive in a mail app shows in `zele mail list --folder archive`. A message you archive with the CLI disappears from the mail app's inbox within an hour.
 - **No push yet.** Mail apps check for new mail on their own timer, usually every 1 to 15 minutes. A manual refresh shows new mail in a few seconds.
 - **Mail that exists when you turn this on** shows as read. Only mail that arrives later shows as unread.
 
@@ -137,7 +139,8 @@ Mail apps send through the same **Cloudflare Email Sending** setup as `zele mail
 
 - The **From address must be the address of the app password**. Other senders are refused.
 - **Workers Free** sends only to verified destination addresses. Sending to anyone needs Workers Paid, the same rule as for the CLI.
-- A message has at most **50 recipients** and **25 MiB**.
+- A message has at most **25 MiB**, and 50 recipients per submission.
+- If Cloudflare takes only some recipients, a **notice mail in your inbox** names the others. The mail app itself shows no error in that case.
 - The mail app saves its own copy in Sent. You see it in `zele mail list --folder sent` too.
 
 <Aside>
@@ -167,3 +170,4 @@ This removes the `zele-mail.<domain>` hostname and **deletes every app password*
 | Repeated wrong passwords become slow         | The gateway delays logins after failures from the same network, up to 30 seconds, for 15 minutes.      |
 | Sending fails with a plan or recipient error | Workers Free sends only to verified addresses. Check `zele domain status <domain>`.                    |
 | The mail app cannot create a folder          | Folders are fixed. Use Archive.                                                                        |
+| Sync stops on a very large mailbox           | Workers Free allows 100,000 requests and 5 million database rows read per day. Use Workers Paid.       |

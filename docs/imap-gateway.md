@@ -70,7 +70,6 @@ type Folder = {
 
 type Entry = {
   uid: number
-  key: string     // R2 key; pass it back to GET /body
   size: number    // bytes of the raw message
   date: string    // ISO internal date
   flags: string[] // IMAP system flags (\\Seen, \\Flagged, \\Answered, \\Deleted, \\Draft) and keywords
@@ -86,8 +85,8 @@ JSON body, JSON response. `content-type: application/json`.
 
 ```ts
 type Rpc =
-  | { op: 'folders' }
-  // → { address: string; folders: Folder[] }
+  | { op: 'folders'; folder?: FolderName }
+  // → { address: string; folders: Folder[] }   with folder: only that one (IMAP STATUS), else all five
   | { op: 'snapshot'; folder: FolderName; since: number; after?: number }
   // → { folder: Folder; changed: Entry[]; gone: number[]; more: boolean }
   //   changed: entries with modseq > since and uid > after, ascending by uid, at most 5000 per call.
@@ -109,16 +108,26 @@ type Rpc =
 ## Message bytes
 
 ```http
-GET  /body?key=<url-encoded Entry.key>           → 200 message/rfc822, streamed, with content-length
+POST /bodies   { "folder": FolderName, "uids": number[], "head"?: number }   → 200 application/octet-stream
 PUT  /append/<folder>?flags=<comma list>&date=<ISO>   body: raw message → { uid: number; uidValidity: number }
 POST /submit?from=<address>&to=<address>&to=...       body: raw MIME    → { accepted: string[]; rejected: string[] }
 ```
 
-- `body`: the Worker checks that the key is inside the authenticated mailbox. It does not call the Durable Object.
+- `bodies`: many messages in one call, so a sync costs few Worker requests. 1 to 100 uids. The response is a
+  stream of frames in request order: `uid` (u32 big-endian), `length` (u32 big-endian), then `length` bytes of the
+  raw message. A uid that no longer exists has length `0xFFFFFFFF` and no bytes. With `head` (1 to 262144),
+  each frame holds at most that many bytes from the start of the message (for headers). A stream that ends
+  inside a frame is an error. The gateway picks the uids of one call so that their sizes fit its own memory budget.
 - `append`: stores the message in R2 and assigns its UID. `flags` can be empty; `date` is optional (default: now).
+- `submit` refuses with `400` a header section that has a bare CR, a bare LF (not part of CRLF) or a line
+  without a valid field name: mail servers split such lines differently, which can hide a From line from the check.
 - `submit`: `from` must be the authenticated address, and the message must have exactly one From mailbox, equal to it (any display name). The Worker sends through Cloudflare
-  Email Sending, one send per recipient, and refuses a second submit with the same `Message-ID` (`409 duplicate`).
-  `rejected` lists recipients Cloudflare did not take while others were accepted; the response then has a `message`.
+  Email Sending, one send per recipient. Each (`Message-ID`, recipient) pair is sent at most once: a second submit
+  of the same message sends only to recipients that were not tried before (a mail app splits a long recipient
+  list over several transactions), and answers `409 duplicate` when every recipient was already sent.
+  `rejected` lists recipients Cloudflare did not take, or whose result is unknown, while others were accepted;
+  the response then has a `message`, and the Worker files a notice mail in `inbox` that names them, because
+  mail apps do not show the text of a `250` reply.
   The Worker removes `Bcc` and headers Cloudflare refuses (anything not standard and not `X-`), and adds a
   `Message-ID` when there is none.
 - **No Sent copy is filed by `submit`.** Mail apps save their own copy with IMAP APPEND to `Sent`; a second
@@ -149,6 +158,9 @@ Every response has `x-zele-worker: <WORKER_VERSION>`.
 - **Worker URL:** `https://zele-mail.<domain of the login address>`. Nothing else is configurable per user.
 - **SSRF:** the domain comes from an untrusted login name. The gateway resolves the host itself and refuses
   private, loopback, link-local and unique-local addresses (this includes Fly's private network), and never follows redirects.
-- **Stateless:** no disk state. Session state (selected folder, message list, credential) lives in memory per connection.
+- **Stateless:** nothing is kept after a command. A large message passes through a temp file while it is uploaded. Session state (selected folder, message list, credential) lives in memory per connection.
+- **Every Worker is untrusted.** Anybody can log in with an address on a domain they own and answer as its
+  "Worker". The gateway caps the size of every response, the memory and temp-file space of one session and of
+  one client, and the time of every wait, so one Worker or client cannot slow others.
 - **Limits:** connections per client IP, a delay after failed logins, and timeouts for idle and unauthenticated connections.
 - **Logs:** never log passwords, message content, subjects or addresses of other people.
