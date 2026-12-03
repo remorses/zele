@@ -7,10 +7,14 @@
 //
 // Setup is idempotent: run it again to update the Worker after a zele upgrade,
 // or on another machine to add the same domain there.
+//
+//   zele domain imap enable hello@example.com ──► Worker with IMAP bindings ──► zele-mail.example.com
+//        ──► app password (hash in R2) ──► settings for Apple Mail, Thunderbird, phones
+//   Mail apps then use the zele gateway (mail.zele.sh). Off by default. See docs/imap-gateway.md.
 
 import { z } from 'zod'
 import * as clack from '@clack/prompts'
-import { isAgent, type GokeExecutionContext } from 'goke'
+import { colors, isAgent, type GokeExecutionContext } from 'goke'
 import type { ZeleCli } from '../cli-types.js'
 import {
   clearDomainSetup,
@@ -23,18 +27,28 @@ import {
 } from '../auth.js'
 import {
   BUCKET_NAME,
+  GATEWAY_HOST,
+  GATEWAY_IMAP_PORT,
+  GATEWAY_SMTP_PORT,
   WORKER_NAME,
   checkMailProvider,
+  createAppPassword,
   createCloudflare,
+  deleteAppPasswords,
   deleteDomainMail,
   domainStatus,
   ensureBucket,
+  ensureGatewayDomain,
   ensureRouting,
   ensureSending,
   ensureWorker,
   findZone,
+  gatewayEnabled,
+  listAppPasswords,
   loginCloudflare,
+  removeGatewayDomain,
   removeRouting,
+  workerHostname,
   type CloudflareAccountTokens,
   type CloudflareTokens,
   type RoutingMode,
@@ -168,6 +182,65 @@ async function setupDomain({ out, ctx, domain, address, mode, receiveOnly, saved
     sending,
     receiving: routing.mode === 'catch-all' ? `every address @${domain} (${routing.step})` : `only ${address} (${routing.step})`,
   }
+}
+
+/** A full address on a domain that is set up on this machine, with a fresh Cloudflare client for it. */
+async function mailboxAccess(out: Output, input: string) {
+  const address = input.trim().toLowerCase()
+  if (!z.email().safeParse(address).success) out.fail(new Error(`"${input}" is not an email address. Example: hello@example.com`))
+  const access = await domainAccess(out, address.slice(address.lastIndexOf('@') + 1))
+  return { address, ...access }
+}
+
+async function domainAccess(out: Output, domain: string) {
+  const account = accountForDomain(domain)
+  if (!account) out.fail(new Error(`${domain} is not set up on this machine. Run: zele domain setup ${domain}`))
+  const tokens = await freshCloudflareTokens(account.email)
+  if (tokens instanceof Error) out.fail(tokens)
+  return { domain, tokens, cf: await createCloudflare({ accessToken: tokens.accessToken }) }
+}
+
+/** What a person types into a mail app. password is null when it was shown before and is not stored. */
+function mailAppSettings({ address, password }: { address: string; password: string | null }) {
+  return {
+    email: address,
+    username: address,
+    password: password ?? '(the app password you saved)',
+    imap: { host: GATEWAY_HOST, port: GATEWAY_IMAP_PORT, security: 'SSL/TLS' },
+    smtp: { host: GATEWAY_HOST, port: GATEWAY_SMTP_PORT, security: 'SSL/TLS' },
+  }
+}
+
+/** The settings as a box, for a person who copies them into Apple Mail, Thunderbird or a phone. */
+export function renderSettingsCard(settings: ReturnType<typeof mailAppSettings>): string {
+  const server = (kind: string, { host, port, security }: { host: string; port: number; security: string }) => `${kind}  ${host}  port ${port}  ${security}`
+  const rows: Array<[label: string, value: string, paint?: (text: string) => string]> = [
+    ['Email', settings.email],
+    ['Username', settings.username],
+    ['Password', settings.password, (text) => colors.bold(colors.cyan(text))],
+    ['', ''],
+    ['Incoming', server('IMAP', settings.imap)],
+    ['Outgoing', server('SMTP', settings.smtp)],
+  ]
+  const title = 'Mail app settings'
+  const labelWidth = Math.max(...rows.map(([label]) => label.length))
+  const plain = rows.map(([label, value]) => (label ? `${label.padEnd(labelWidth)}   ${value}` : ''))
+  const width = Math.max(title.length, ...plain.map((line) => line.length))
+  const frame = (text: string, visible: string) => `${colors.dim('│')}  ${text}${' '.repeat(width - visible.length)}  ${colors.dim('│')}`
+  return [
+    colors.dim(`┌${'─'.repeat(width + 4)}┐`),
+    frame(colors.bold(title), title),
+    frame('', ''),
+    ...rows.map(([label, value, paint], i) => frame(label ? `${colors.dim(label.padEnd(labelWidth))}   ${paint ? paint(value) : value}` : '', plain[i]!)),
+    colors.dim(`└${'─'.repeat(width + 4)}┘`),
+  ].join('\n')
+}
+
+/** A box in a terminal, YAML for scripts and agents. */
+function printMailAppSettings(out: Output, { address, password }: { address: string; password: string | null }) {
+  const settings = mailAppSettings({ address, password })
+  if (isAgent || !process.stdout.isTTY) return out.printYaml(settings)
+  out.log(renderSettingsCard(settings))
 }
 
 export function registerDomainCommands(cli: ZeleCli) {
@@ -317,6 +390,12 @@ export function registerDomainCommands(cli: ZeleCli) {
       const cf = await createCloudflare({ accessToken: tokens.accessToken })
       const rules = await removeRouting({ cf, zoneId: tokens.zoneId, zoneName: tokens.zoneName ?? domain, domain })
       if (rules instanceof Error) out.fail(rules)
+      // Mail app access goes with the domain, before the local account: an app password that stays in R2
+      // still opens the mailbox through another domain of the same Worker, and only this account can delete it.
+      const gateway = await removeGatewayDomain({ cf, accountId: tokens.accountId, domain })
+      if (gateway instanceof Error) out.fail(gateway)
+      const passwords = await deleteAppPasswords({ cf, accountId: tokens.accountId, domain })
+      if (passwords instanceof Error) out.fail(passwords)
       const deleted = options.deleteMail ? await deleteDomainMail({ cf, accountId: tokens.accountId, domain }) : 0
       if (deleted instanceof Error) out.fail(deleted)
       const removed = await removeCloudflareAccount(account.email)
@@ -326,5 +405,122 @@ export function registerDomainCommands(cli: ZeleCli) {
       out.printYaml({ domain, routing_rules_removed: rules, messages_deleted: deleted })
       out.success(`Removed ${domain}`)
       out.hint('The Worker, the bucket, Email Sending and the MX records stay. Remove them in the Cloudflare dashboard if no other domain uses them.')
+    })
+
+  cli
+    .command('domain imap enable <address>', 'Turn on IMAP and SMTP for one address of a custom domain, so Apple Mail, Thunderbird or a phone can read and send its mail. Adds an API to your `zele-domain-mail` Worker at `zele-mail.<domain>` and prints an app password with the settings to type into the mail app. Mail apps connect to the zele gateway, which forwards to your Worker and stores nothing; your mail stays in your Cloudflare account. Off until you run this. Run it for each address; the password is shown once')
+    .section('Domains')
+    .option('--name <name>', z.string().optional().describe('Label for the app password, like the device that uses it (default: mail app)'))
+    .example('zele domain imap enable hello@example.com')
+    .example('zele domain imap enable hello@example.com --name iphone')
+    .action(async (addressArg, options, ctx) => {
+      const out: Output = createOutput(ctx)
+      const { address, domain, tokens, cf } = await mailboxAccess(out, addressArg)
+      out.hint(`Mail apps will connect to the zele gateway (${GATEWAY_HOST}). It forwards IMAP and SMTP to your Worker and stores nothing.`)
+      out.hint('Your mail and the app password pass through the gateway in memory. Mail stays in your Cloudflare account.')
+
+      out.hint(`Updating Worker ${WORKER_NAME}...`)
+      const worker = await ensureWorker({ cf, accountId: tokens.accountId, domain, imap: true })
+      if (worker instanceof Error) out.fail(worker)
+      out.hint(`Connecting ${workerHostname(domain)} to the Worker...`)
+      const gateway = await ensureGatewayDomain({ cf, accountId: tokens.accountId, zoneId: tokens.zoneId, domain })
+      if (gateway instanceof Error) out.fail(gateway)
+
+      const existing = await listAppPasswords({ cf, accountId: tokens.accountId, domain })
+      if (existing instanceof Error) out.fail(existing)
+      if (existing.some((password) => password.address === address)) {
+        printMailAppSettings(out, { address, password: null })
+        out.success(`IMAP and SMTP are already on for ${address}`)
+        out.hint(`For another device, create one more password: zele domain password create ${address}`)
+        return
+      }
+      const created = await createAppPassword({ cf, accountId: tokens.accountId, domain, address, name: options.name ?? 'mail app' })
+      if (created instanceof Error) out.fail(created)
+      printMailAppSettings(out, { address, password: created.password })
+      out.success(`IMAP and SMTP are on for ${address}`)
+      out.hint('The password is shown only now. Save it in the mail app or a password manager.')
+      out.hint('In the mail app, add an "Other" or IMAP account with manual setup, and use the address as username for both servers.')
+      if (gateway === 'created') out.hint(`${workerHostname(domain)} can take a minute to answer the first time.`)
+      out.hint(`Turn off: zele domain imap disable ${domain}`)
+    })
+
+  cli
+    .command('domain imap disable <domain>', 'Turn off IMAP and SMTP for a custom domain: remove the `zele-mail.<domain>` URL of the Worker and delete every app password of the domain. Mail apps stop working. Stored mail and the CLI are not affected')
+    .section('Domains')
+    .option('--force', 'Skip confirmation')
+    .example('zele domain imap disable example.com --force')
+    .action(async (domainArg, options, ctx) => {
+      const out: Output = createOutput(ctx)
+      const { domain, tokens, cf } = await domainAccess(out, normalizeDomain(out, domainArg))
+      if (!options.force) {
+        if (isAgent || !process.stdin.isTTY) out.fail(new Error(`Use --force to turn off non-interactively: zele domain imap disable ${domain} --force`))
+        const confirmed = await clack.confirm({ message: `Turn off IMAP and SMTP for ${domain}? Mail apps stop working.`, initialValue: false })
+        if (clack.isCancel(confirmed) || !confirmed) return
+      }
+      const removed = await removeGatewayDomain({ cf, accountId: tokens.accountId, domain })
+      if (removed instanceof Error) out.fail(removed)
+      const passwords = await deleteAppPasswords({ cf, accountId: tokens.accountId, domain })
+      if (passwords instanceof Error) out.fail(passwords)
+      out.printYaml({ domain, gateway_url_removed: removed, app_passwords_deleted: passwords.length })
+      out.success(`IMAP and SMTP are off for ${domain}`)
+    })
+
+  cli
+    .command('domain password create <address>', 'Create one more app password for an address, for another mail app or device. IMAP must be on (`zele domain imap enable`). The password is shown once')
+    .section('Domains')
+    .option('--name <name>', z.string().optional().describe('Label for the app password, like the device that uses it (default: mail app)'))
+    .example('zele domain password create hello@example.com --name laptop')
+    .action(async (addressArg, options, ctx) => {
+      const out: Output = createOutput(ctx)
+      const { address, domain, tokens, cf } = await mailboxAccess(out, addressArg)
+      const enabled = await gatewayEnabled({ cf, accountId: tokens.accountId, domain })
+      if (enabled instanceof Error) out.fail(enabled)
+      if (!enabled) out.fail(new Error(`IMAP is off for ${domain}. Turn it on first: zele domain imap enable ${address}`))
+      const created = await createAppPassword({ cf, accountId: tokens.accountId, domain, address, name: options.name ?? 'mail app' })
+      if (created instanceof Error) out.fail(created)
+      printMailAppSettings(out, { address, password: created.password })
+      out.success(`Created app password ${created.id} for ${address}`)
+      out.hint('The password is shown only now. Save it in the mail app or a password manager.')
+    })
+
+  cli
+    .command('domain password list [domain]', 'List the app passwords mail apps use (ID, address, label, creation date). The passwords themselves are never stored. Omit the domain to list all')
+    .section('Domains')
+    .example('zele domain password list')
+    .example('zele domain password list example.com')
+    .action(async (domainArg, _options, ctx) => {
+      const out: Output = createOutput(ctx)
+      const wanted = domainArg ? normalizeDomain(out, domainArg) : null
+      const domains = listCloudflareAccounts().map((a) => a.tokens.domain).filter((d) => !wanted || d === wanted)
+      if (domains.length === 0) out.fail(new Error(wanted ? `${wanted} is not set up on this machine. See: zele domain list` : 'No custom domains. Run: zele domain setup <domain>'))
+      const items: Record<string, unknown>[] = []
+      for (const domain of domains) {
+        const { tokens, cf } = await domainAccess(out, domain)
+        const passwords = await listAppPasswords({ cf, accountId: tokens.accountId, domain })
+        if (passwords instanceof Error) out.fail(passwords)
+        items.push(...passwords)
+      }
+      out.printList(items, { summary: `${items.length} app password(s)` })
+      if (items.length === 0) out.hint('Create one: zele domain imap enable <address>')
+    })
+
+  cli
+    .command('domain password delete [...ids]', 'Revoke app passwords by ID (see `zele domain password list`). The mail apps that use them stop working within a minute')
+    .section('Domains')
+    .example('zele domain password delete k7qw93fd')
+    .action(async (ids, _options, ctx) => {
+      const out: Output = createOutput(ctx)
+      if (ids.length === 0) out.fail(new Error('Pass at least one app password ID. See: zele domain password list'))
+      const deleted: Record<string, unknown>[] = []
+      for (const domain of listCloudflareAccounts().map((a) => a.tokens.domain)) {
+        const { tokens, cf } = await domainAccess(out, domain)
+        const removed = await deleteAppPasswords({ cf, accountId: tokens.accountId, domain, ids })
+        if (removed instanceof Error) out.fail(removed)
+        deleted.push(...removed)
+      }
+      const missing = ids.filter((id) => !deleted.some((password) => password.id === id))
+      if (missing.length > 0) out.hint(`No app password with ID: ${missing.join(', ')}`)
+      out.printList(deleted, { summary: `Deleted ${deleted.length} app password(s)` })
+      if (deleted.length === 0) out.exit(1)
     })
 }

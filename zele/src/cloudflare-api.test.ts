@@ -5,16 +5,16 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { expect, test } from 'vitest'
-import { WORKER_JS, decodeKeyIndex, decodeMailbox, encodeMailbox, mailProviderConflict, messageKey, parseObjectKey, parseThreadId, pickRoutingMode, rawHeaderGetter, stampTime } from './cloudflare-api.js'
+import { receiveEmail } from '../../domain-worker/src/mail.ts'
+import { WORKER_VERSION, appPasswordKey, decodeKeyIndex, generateAppPassword, hashAppSecret, parseAppPassword, parseAppPasswordKey, decodeMailbox, encodeMailbox, mailProviderConflict, messageKey, parseObjectKey, parseThreadId, pickRoutingMode, rawHeaderGetter, stampTime } from './cloudflare-api.js'
 
 // The Worker and the CLI must write the same key index, or list output differs by folder.
 async function runWorker({ to, from = 'bounce@sender.example', headers }: { to: string; from?: string; headers: Record<string, string> }) {
-  const worker = await import(`data:text/javascript,${encodeURIComponent(WORKER_JS)}`)
   const puts: Array<{ key: string; options: unknown }> = []
   const rejects: string[] = []
-  await worker.default.email(
-    { from, to, headers: new Headers(headers), raw: new Response('Subject: x\r\n\r\nbody').body, setReject: (reason: string) => rejects.push(reason) },
-    { ZELE_WORKER_VERSION: '4', MAIL: { put: async (key: string, _raw: ArrayBuffer, options: unknown) => puts.push({ key, options }) } },
+  await receiveEmail(
+    { from, to, headers: new Headers(headers), raw: new Response('Subject: x\r\n\r\nbody').body!, setReject: (reason: string) => rejects.push(reason) },
+    { ZELE_WORKER_VERSION: String(WORKER_VERSION), MAIL: { put: async (key: string, _raw: ArrayBuffer, options: unknown) => puts.push({ key, options }) } },
   )
   return Object.assign(puts, { rejects })
 }
@@ -34,7 +34,7 @@ test('Worker key and CLI key index agree, and decode to the list and envelope fi
   expect(put!.options).toMatchInlineSnapshot(`
     {
       "customMetadata": {
-        "v": "4",
+        "v": "6",
       },
       "httpMetadata": {
         "contentType": "message/rfc822",
@@ -119,7 +119,7 @@ test('broken indexes and stray keys decode to nothing', () => {
     'example.com/hello/inbox/123.abc',
     `example.com/inbox/${stamp}.e30`,
     `example.com/Hello/inbox/${stamp}.e30`,
-    `example.com/hello/drafts/${stamp}.e30`,
+    `example.com/hello/spam/${stamp}.e30`,
     `example.com/hello/inbox/x/${stamp}.e30`,
   ].map(parseObjectKey)).toEqual([null, null, null, null, null, null, null])
 })
@@ -181,7 +181,7 @@ test('thread IDs carry the mailbox', () => {
   `)
   expect([
     'inbox:8203871234618-491ced87',
-    'hello:drafts:8203871234618-491ced87',
+    'hello:spam:8203871234618-491ced87',
     'Hello:inbox:8203871234618-491ced87',
     'hello:INBOX:123',
     'a:b:inbox:8203871234618-491ced87',
@@ -273,4 +273,21 @@ test('domain status reports a failed or unfinished detached setup and exits 1', 
   } finally {
     fs.rmSync(home, { recursive: true, force: true })
   }
+})
+
+test('app passwords: generate, parse what a person types, and key round trip', async () => {
+  const generated = generateAppPassword()
+  expect(generated.password).toMatch(/^([a-z2-7]{4}-){7}[a-z2-7]{4}$/)
+  expect(parseAppPassword(generated.password.toUpperCase().replaceAll('-', ' '))).toEqual({ id: generated.id, secret: generated.secret })
+  expect(['short', generated.password + 'a', generated.password.replace(/.$/, '1')].map(parseAppPassword)).toEqual([null, null, null])
+  const key = appPasswordKey({ domain: 'example.com', mailbox: 'hello', id: generated.id })
+  expect(parseAppPasswordKey(key)).toEqual({ domain: 'example.com', mailbox: 'hello', id: generated.id })
+  expect(parseAppPasswordKey('example.com/hello/inbox/x')).toBe(null)
+  expect(await hashAppSecret('abc')).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
+})
+
+// WORKER_JS is generated from domain-worker/src. A stale bundle would deploy old Worker code.
+test('the Worker bundle is up to date with domain-worker/src', async () => {
+  const check = await promisify(execFile)('bun', ['scripts/build.ts', '--check'], { cwd: path.resolve(import.meta.dirname, '../../domain-worker') })
+  expect(check.stdout).toContain('up to date')
 })

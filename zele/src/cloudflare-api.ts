@@ -10,6 +10,11 @@
 // <mailbox> is the encoded local part of the SMTP RCPT TO (received) or of the selected
 // address (Sent copies), so listing one address reads only its own prefix.
 //
+// Mail apps (IMAP and SMTP) are optional: `zele domain imap enable` adds a fetch API to the same
+// Worker, for the zele mail gateway. See docs/imap-gateway.md.
+//
+//   mail app ─► mail.zele.sh gateway ─HTTPS─► zele-mail.<domain> ─► Worker fetch() ─► Mailbox DO + R2
+//
 // Setup is idempotent: it finds existing resources by fixed names plus an ownership
 // marker (the ZELE_WORKER_VERSION binding, the .zele object), so running it again on
 // another machine or after a zele update only changes what is missing or outdated.
@@ -28,7 +33,21 @@ import {
   MailProviderMxError,
   WorkerNewerError,
 } from './api-utils.js'
+import { WORKER_JS } from './domain-worker.generated.js'
+import {
+  appPasswordKey,
+  appPasswordPrefix,
+  decodeMailbox,
+  encodeMailbox,
+  generateAppPassword,
+  hashAppSecret,
+  parseAppPasswordKey,
+  type AppPasswordRecord,
+} from './mail-keys.js'
 import { createPkce, waitForOAuthCode, type BrowserAuthOptions, type LoopbackRedirect } from './oauth-callback-server.js'
+
+export * from './mail-keys.js'
+export { WORKER_JS }
 
 // ---------------------------------------------------------------------------
 // Names and versions
@@ -39,154 +58,32 @@ export const WORKER_NAME = 'zele-domain-mail'
 export const BUCKET_NAME = 'zele-domain-mail'
 /** Written to the bucket on creation. A same-named bucket without it is not ours. */
 const BUCKET_MARKER_KEY = '.zele'
-/** Bump only when WORKER_JS changes. Setup redeploys older Workers and refuses to downgrade newer ones. */
-export const WORKER_VERSION = 4
+/**
+ * Bump only when WORKER_JS changes (domain-worker/ builds it). Setup redeploys older Workers and
+ * refuses to downgrade newer ones. Keep ZELE_WORKER_VERSION in domain-worker/wrangler.jsonc the same.
+ */
+export const WORKER_VERSION = 6
 const WORKER_VERSION_BINDING = 'ZELE_WORKER_VERSION'
 const WORKER_COMPATIBILITY_DATE = '2026-11-01'
 
-/** Stamps count down from this, so a lexicographic R2 list returns the newest mail first. */
-const MAX_STAMP_MS = 9_999_999_999_999
-const STAMP_DIGITS = 13
-/** 13 reversed-time digits, then 8 random hex digits. Assigned once; moves between folders keep it. */
-const STAMP_PATTERN = /^\d{13}-[0-9a-f]{8}$/
-/** Output of encodeMailbox: lowercase atext kept, every other byte as %XX. Never contains / or :. */
-const MAILBOX_PATTERN = /^(?:[a-z0-9._+-]|%[0-9A-F]{2})+$/
-
-/**
- * Path segment of a mailbox: the lowercased local part of an address, with every byte
- * outside [a-z0-9._+-] written as %XX, so any local part is one safe key segment.
- * Null when there is no local part or it encodes to more than 192 chars (RFC 5321 allows 64 octets).
- * Self-contained: WORKER_JS embeds its source.
- */
-export function encodeMailbox(address: string): string | null {
-  const MAX_MAILBOX_CHARS = 192
-  const at = address.lastIndexOf('@')
-  if (at <= 0) return null
-  let encoded = ''
-  for (const byte of new TextEncoder().encode(address.slice(0, at).toLowerCase())) {
-    const char = String.fromCharCode(byte)
-    encoded += /[a-z0-9._+-]/.test(char) ? char : '%' + byte.toString(16).toUpperCase().padStart(2, '0')
-  }
-  return encoded.length <= MAX_MAILBOX_CHARS ? encoded : null
+/** Where mail apps connect. One gateway for every domain; it holds no mail. */
+export const GATEWAY_HOST = 'mail.zele.sh'
+export const GATEWAY_IMAP_PORT = 993
+export const GATEWAY_SMTP_PORT = 465
+/** The gateway calls the Worker at this fixed name on the user's own domain, so it needs no directory. */
+export function workerHostname(domain: string): string {
+  return `zele-mail.${domain}`
 }
-
-/** Local part of an encoded mailbox. Null for segments encodeMailbox never writes. */
-export function decodeMailbox(encoded: string): string | null {
-  if (!MAILBOX_PATTERN.test(encoded)) return null
-  const local = errore.try(() => decodeURIComponent(encoded))
-  return local instanceof Error ? null : local
-}
-
-/**
- * List fields of a message, kept in its R2 key: <domain>/<folder>/<stamp>.<index>.
- * The REST API cannot write custom metadata, so the key is the only index that both
- * the Worker and the CLI can write, and that survives moves between folders.
- * Header values (f, t, c, s, r) are raw and untrusted (RFC 2047 words stay encoded).
- * Envelope values come from Cloudflare or from zele itself, never from headers:
- * rt is the SMTP RCPT TO of received mail (the address on our domain that got it; the
- * key's mailbox segment is derived from it), mf the SMTP MAIL FROM (received: the sender's
- * bounce address, unauthenticated; Sent copies: our From address). Sent copies never have rt.
- */
-export type KeyIndex = { f?: string; t?: string; c?: string; s?: string; r?: string; m?: 1; rt?: string; mf?: string }
-export type KeyEnvelope = { rt?: string; mf?: string }
-const INDEX_TEXT_FIELDS = ['f', 't', 'c', 's', 'r', 'rt', 'mf'] as const
-
-/**
- * Builds the key index from header lookups and envelope addresses, at most maxChars long.
- * Header fields are cut until the base64url text fits. Envelope addresses are never cut,
- * only dropped (mf first) when even the header-free index does not fit.
- * Self-contained: WORKER_JS embeds its source.
- */
-export function encodeKeyIndex({ get, envelope, maxChars }: { get: (name: string) => string | null | undefined; envelope: KeyEnvelope; maxChars: number }): string {
-  const MAX_FIELD_CHARS = 200
-  const MAX_ADDRESS_CHARS = 254
-  const clean = (name: string) => (get(name) ?? '').replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, MAX_FIELD_CHARS)
-  const address = (value: string | undefined) => (value && value.length <= MAX_ADDRESS_CHARS && !/[\s\u0000-\u001f\u007f]/.test(value) ? value : '')
-  const index: Record<string, string | number> = { rt: address(envelope.rt), mf: address(envelope.mf), f: clean('from'), t: clean('to'), c: clean('cc'), s: clean('subject'), r: clean('in-reply-to') }
-  if (/multipart\/mixed/i.test(get('content-type') ?? '')) index.m = 1
-  const encode = () => {
-    const json = JSON.stringify(Object.fromEntries(Object.entries(index).filter(([, value]) => value !== '')))
-    let binary = ''
-    for (const byte of new TextEncoder().encode(json)) binary += String.fromCharCode(byte)
-    return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')
-  }
-  let encoded = encode()
-  for (const field of ['c', 't', 's', 'r', 'f']) {
-    // Each pass removes at least 5 chars, so the loop ends even when JSON escapes make the estimate low.
-    while (encoded.length > maxChars && String(index[field] ?? '') !== '') {
-      const value = String(index[field])
-      index[field] = value.slice(0, Math.max(0, value.length - Math.ceil((encoded.length - maxChars) * 0.75) - 4))
-      encoded = encode()
-    }
-  }
-  for (const field of ['mf', 'rt']) {
-    if (encoded.length <= maxChars) break
-    index[field] = ''
-    encoded = encode()
-  }
-  return encoded
-}
-
-/**
- * Full R2 key <domain>/<mailbox>/<folder>/<stamp>.<index>. The index budget assumes the
- * longest folder name, so moving the key to any folder keeps it under R2's 1024 bytes.
- * Self-contained: WORKER_JS embeds its source.
- */
-export function messageKey({ domain, mailbox, folder, stamp, get, envelope }: {
-  domain: string
-  mailbox: string
-  folder: string
-  stamp: string
-  get: (name: string) => string | null | undefined
-  envelope: KeyEnvelope
-}): string {
-  const MAX_KEY_BYTES = 1024
-  const longest = domain + '/' + mailbox + '/archive/' + stamp + '.'
-  const maxChars = MAX_KEY_BYTES - new TextEncoder().encode(longest).length
-  return domain + '/' + mailbox + '/' + folder + '/' + stamp + '.' + encodeKeyIndex({ get, envelope, maxChars })
-}
-
-/** Invalid base64, JSON or field types decode to empty fields: a bad index never breaks a listing. */
-export function decodeKeyIndex(encoded: string): KeyIndex {
-  if (!/^[A-Za-z0-9_-]*$/.test(encoded)) return {}
-  const parsed = errore.try(() => JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')))
-  if (parsed instanceof Error || typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
-  const index: KeyIndex = {}
-  for (const [name, value] of Object.entries(parsed)) {
-    const field = INDEX_TEXT_FIELDS.find((f) => f === name)
-    if (field && typeof value === 'string' && value !== '') index[field] = value
-    if (name === 'm' && value === 1) index.m = 1
-  }
-  return index
-}
-
-// The Worker has only an email() handler: no fetch handler, no workers.dev URL, no secret.
-// It reuses the key functions' source, so the Worker and the CLI write the same keys.
-export const WORKER_JS = `// zele-domain-mail: stores every routed email in R2. Managed by zele, see: zele domain status
-const MAX_STAMP_MS = 9999999999999
-${encodeMailbox.toString()}
-${encodeKeyIndex.toString()}
-${messageKey.toString()}
-
-export default {
-  async email(message, env) {
-    const domain = message.to.slice(message.to.lastIndexOf('@') + 1).toLowerCase()
-    const mailbox = encodeMailbox(message.to)
-    if (mailbox === null) {
-      message.setReject('Mailbox name too long')
-      return
-    }
-    const stamp = String(MAX_STAMP_MS - Date.now()).padStart(13, '0') + '-' + crypto.randomUUID().slice(0, 8)
-    const get = (name) => message.headers.get(name)
-    const key = messageKey({ domain, mailbox, folder: 'inbox', stamp, get, envelope: { rt: message.to, mf: message.from } })
-    const raw = await new Response(message.raw).arrayBuffer()
-    await env.MAIL.put(key, raw, {
-      httpMetadata: { contentType: 'message/rfc822' },
-      customMetadata: { v: env.ZELE_WORKER_VERSION },
-    })
-  },
-}
-`
+/** Bindings only an IMAP-enabled Worker has. Without them its fetch() answers 404. */
+const MAILBOX_BINDING = 'MAILBOX'
+const MAILBOX_CLASS = 'Mailbox'
+const MAILBOX_MIGRATION_TAG = 'v1'
+const RATE_LIMIT_BINDING = 'RPC_LIMITER'
+/** Any integer that is unique in the account: it names the counters of this limiter. */
+const RATE_LIMIT_NAMESPACE = '7301'
+/** Per client IP and Cloudflare location. All real traffic comes from the gateway, and a first sync is many calls. */
+const RATE_LIMIT_PER_MINUTE = 1000
+const SEND_BINDING = 'EMAIL'
 
 // ---------------------------------------------------------------------------
 // OAuth (PKCE public client registered in zele's Cloudflare account)
@@ -448,24 +345,34 @@ function r2Hint<E extends Error>(err: E): E | CloudflareApiError {
   })
 }
 
-/** Deployed Worker version, null when there is no Worker. A same-named Worker without our binding is a conflict. */
-export async function deployedWorkerVersion({ cf, accountId, domain }: { cf: Cloudflare; accountId: string; domain: string }) {
+/**
+ * The deployed Worker: its version and if it has the IMAP bindings. Null when there is no Worker.
+ * A same-named Worker without our binding is a conflict.
+ */
+export async function deployedWorker({ cf, accountId, domain }: { cf: Cloudflare; accountId: string; domain: string }) {
   const settings = await cfFind({ action: 'Worker lookup', domain, run: () => cf.workers.scripts.scriptAndVersionSettings.get(WORKER_NAME, { account_id: accountId }) })
   if (settings instanceof Error) return settings
   if (settings === null) return null
-  const binding = (settings.bindings ?? []).find((b) => b.name === WORKER_VERSION_BINDING)
+  const bindings = settings.bindings ?? []
+  const binding = bindings.find((b) => b.name === WORKER_VERSION_BINDING)
   if (binding?.type !== 'plain_text') {
     return new CloudflareConflictError({ resource: `Worker ${WORKER_NAME}`, hint: 'Rename or delete it in the Cloudflare dashboard, then run setup again.' })
   }
-  return Number(binding.text)
+  return { version: Number(binding.text), imap: bindings.some((b) => b.name === MAILBOX_BINDING && b.type === 'durable_object_namespace') }
 }
 
-/** Uploads WORKER_JS when missing or older. Never downgrades a Worker deployed by a newer zele. */
-export async function ensureWorker({ cf, accountId, domain }: { cf: Cloudflare; accountId: string; domain: string }): Promise<StepResult | WorkerNewerError | CloudflareApiError | CloudflareConflictError | CloudflareAuthError> {
-  const deployed = await deployedWorkerVersion({ cf, accountId, domain })
+/**
+ * Uploads WORKER_JS when missing or older. Never downgrades a Worker deployed by a newer zele.
+ * imap: true adds the IMAP bindings (Durable Object, rate limiter, Email Sending). Undefined keeps
+ * what is deployed, so a setup rerun never turns IMAP off and a plain setup deploys exactly the
+ * receive-only Worker.
+ */
+export async function ensureWorker({ cf, accountId, domain, imap: requestedImap }: { cf: Cloudflare; accountId: string; domain: string; imap?: true }): Promise<StepResult | WorkerNewerError | CloudflareApiError | CloudflareConflictError | CloudflareAuthError> {
+  const deployed = await deployedWorker({ cf, accountId, domain })
   if (deployed instanceof Error) return deployed
-  if (deployed !== null && deployed > WORKER_VERSION) return new WorkerNewerError({ deployed: String(deployed), supported: String(WORKER_VERSION) })
-  if (deployed === WORKER_VERSION) return 'exists'
+  if (deployed !== null && deployed.version > WORKER_VERSION) return new WorkerNewerError({ deployed: String(deployed.version), supported: String(WORKER_VERSION) })
+  const imap = requestedImap ?? deployed?.imap ?? false
+  if (deployed?.version === WORKER_VERSION && deployed.imap === imap) return 'exists'
 
   // TODO: use cf.workers.scripts.update once its multipart body works under Bun. Bun sent the
   // raw multipart text as worker.js ("Invalid left-hand side expression" at worker.js:1:4).
@@ -476,7 +383,16 @@ export async function ensureWorker({ cf, accountId, domain }: { cf: Cloudflare; 
     bindings: [
       { type: 'r2_bucket', name: 'MAIL', bucket_name: BUCKET_NAME },
       { type: 'plain_text', name: WORKER_VERSION_BINDING, text: String(WORKER_VERSION) },
+      ...(imap
+        ? [
+            { type: 'durable_object_namespace', name: MAILBOX_BINDING, class_name: MAILBOX_CLASS },
+            { type: 'ratelimit', name: RATE_LIMIT_BINDING, namespace_id: RATE_LIMIT_NAMESPACE, simple: { limit: RATE_LIMIT_PER_MINUTE, period: 60 } },
+            { type: 'send_email', name: SEND_BINDING },
+          ]
+        : []),
     ],
+    // The Durable Object class is created once, the first time the IMAP bindings are added.
+    ...(imap && !deployed?.imap ? { migrations: { new_tag: MAILBOX_MIGRATION_TAG, new_sqlite_classes: [MAILBOX_CLASS] } } : {}),
   })], { type: 'application/json' }))
   form.append('worker.js', new Blob([WORKER_JS], { type: 'application/javascript+module' }), 'worker.js')
   const uploaded = await cfCall({
@@ -485,7 +401,118 @@ export async function ensureWorker({ cf, accountId, domain }: { cf: Cloudflare; 
     run: () => cf.put(`/accounts/${accountId}/workers/scripts/${WORKER_NAME}`, { body: form }).then(() => 'uploaded' as const),
   })
   if (uploaded instanceof Error) return uploaded
-  return deployed === null ? 'created' : `updated v${deployed} → v${WORKER_VERSION}`
+  if (deployed === null) return 'created'
+  return deployed.version === WORKER_VERSION ? 'updated IMAP bindings' : `updated v${deployed.version} → v${WORKER_VERSION}`
+}
+
+// ---------------------------------------------------------------------------
+// IMAP and SMTP for mail apps: gateway URL of the Worker, and app passwords in R2
+// ---------------------------------------------------------------------------
+
+/** The custom domain zele-mail.<domain> of the Worker, or null. */
+async function findGatewayDomain({ cf, accountId, domain }: { cf: Cloudflare; accountId: string; domain: string }) {
+  const hostname = workerHostname(domain)
+  return cfCall({
+    action: 'Worker custom domain lookup',
+    domain,
+    run: async () => {
+      for await (const entry of cf.workers.domains.list({ account_id: accountId, hostname })) {
+        if (entry.hostname === hostname) return entry
+      }
+      return null
+    },
+  })
+}
+
+/** True when mail apps can reach this domain: the Worker has the IMAP bindings and its zele-mail.<domain> URL. */
+export async function gatewayEnabled({ cf, accountId, domain }: { cf: Cloudflare; accountId: string; domain: string }): Promise<boolean | CloudflareApiError | CloudflareAuthError | CloudflareConflictError> {
+  const [deployed, existing] = await Promise.all([deployedWorker({ cf, accountId, domain }), findGatewayDomain({ cf, accountId, domain })])
+  if (deployed instanceof Error) return deployed
+  if (existing instanceof Error) return existing
+  return Boolean(deployed?.imap) && existing?.service === WORKER_NAME
+}
+
+/** Attaches zele-mail.<domain> to the Worker. Cloudflare creates the DNS record and the certificate. */
+export async function ensureGatewayDomain({ cf, accountId, zoneId, domain }: { cf: Cloudflare; accountId: string; zoneId: string; domain: string }): Promise<StepResult | CloudflareApiError | CloudflareAuthError | CloudflareConflictError> {
+  const existing = await findGatewayDomain({ cf, accountId, domain })
+  if (existing instanceof Error) return existing
+  if (existing?.service === WORKER_NAME) return 'exists'
+  if (existing) {
+    return new CloudflareConflictError({ resource: `The hostname ${workerHostname(domain)}`, hint: `It belongs to the Worker ${existing.service}. Remove that custom domain in the Cloudflare dashboard, then run the command again.` })
+  }
+  const attached = await cfCall({
+    action: 'Worker custom domain setup',
+    domain,
+    run: () => cf.workers.domains.update({ account_id: accountId, hostname: workerHostname(domain), service: WORKER_NAME, zone_id: zoneId }),
+  })
+  if (attached instanceof Error) return attached
+  return 'created'
+}
+
+/** Detaches zele-mail.<domain>, so the gateway cannot reach the Worker for this domain. */
+export async function removeGatewayDomain({ cf, accountId, domain }: { cf: Cloudflare; accountId: string; domain: string }): Promise<boolean | CloudflareApiError | CloudflareAuthError> {
+  const existing = await findGatewayDomain({ cf, accountId, domain })
+  if (existing instanceof Error) return existing
+  if (!existing || existing.service !== WORKER_NAME) return false
+  const removed = await cfCall({ action: 'Worker custom domain removal', domain, run: () => cf.workers.domains.delete(existing.id, { account_id: accountId }) })
+  if (removed instanceof Error) return removed
+  return true
+}
+
+export type AppPassword = { id: string; address: string; name: string; created: string }
+
+/** App passwords of the domain, oldest first. Only the names and dates: the secrets are not stored. */
+export async function listAppPasswords({ cf, accountId, domain }: { cf: Cloudflare; accountId: string; domain: string }): Promise<AppPassword[] | CloudflareApiError | CloudflareAuthError> {
+  const page = await cfCall({
+    action: 'R2 list',
+    domain,
+    run: () => cf.r2.buckets.objects.list(BUCKET_NAME, { account_id: accountId, prefix: appPasswordPrefix({ domain }), per_page: 1000 }),
+  })
+  if (page instanceof Error) return page
+  const passwords: AppPassword[] = []
+  for (const object of page.result) {
+    const parsed = parseAppPasswordKey(object.key ?? '')
+    const local = parsed ? decodeMailbox(parsed.mailbox) : null
+    if (!parsed || local === null) continue
+    const record = await cf.r2.buckets.objects
+      .get(object.key ?? '', { account_id: accountId, bucket_name: BUCKET_NAME })
+      .then((response) => response.json() as Promise<Partial<AppPasswordRecord>>)
+      .catch((err: unknown) => cloudflareError({ action: 'R2 read', domain, err }))
+    if (record instanceof Error) return record
+    passwords.push({ id: parsed.id, address: `${local}@${domain}`, name: String(record.name ?? ''), created: String(record.createdAt ?? '') })
+  }
+  return passwords.sort((a, b) => (a.created < b.created ? -1 : 1))
+}
+
+/** Creates an app password for one address. The returned password is shown once; R2 keeps only its hash. */
+export async function createAppPassword({ cf, accountId, domain, address, name }: { cf: Cloudflare; accountId: string; domain: string; address: string; name: string }) {
+  const mailbox = encodeMailbox(address)
+  if (mailbox === null) return new CloudflareApiError({ action: 'app password', reason: `${address} is not a valid mailbox address` })
+  const generated = generateAppPassword()
+  const record: AppPasswordRecord = { v: 1, hash: await hashAppSecret(generated.secret), name, createdAt: new Date().toISOString() }
+  const stored = await cfCall({
+    action: 'R2 write',
+    domain,
+    run: () =>
+      cf.r2.buckets.objects.upload(appPasswordKey({ domain, mailbox, id: generated.id }), JSON.stringify(record), { account_id: accountId, bucket_name: BUCKET_NAME }, {
+        headers: { 'content-type': 'application/json' },
+      }),
+  })
+  if (stored instanceof Error) return stored
+  return { id: generated.id, password: generated.password }
+}
+
+/** Deletes app passwords by id, or every app password of the domain. Mail apps that use them stop within a minute. */
+export async function deleteAppPasswords({ cf, accountId, domain, ids }: { cf: Cloudflare; accountId: string; domain: string; ids?: string[] }): Promise<AppPassword[] | CloudflareApiError | CloudflareAuthError> {
+  const passwords = await listAppPasswords({ cf, accountId, domain })
+  if (passwords instanceof Error) return passwords
+  const doomed = passwords.filter((password) => !ids || ids.includes(password.id))
+  for (const password of doomed) {
+    const key = appPasswordKey({ domain, mailbox: encodeMailbox(password.address) ?? '', id: password.id })
+    const removed = await cfCall({ action: 'R2 delete', domain, run: () => cf.r2.buckets.objects.delete(key, { account_id: accountId, bucket_name: BUCKET_NAME }) })
+    if (removed instanceof Error) return removed
+  }
+  return doomed
 }
 
 /** Onboards the domain for Email Sending. Cloudflare adds the DKIM, SPF and bounce records itself. */
@@ -637,6 +664,8 @@ export interface DomainStatus {
   worker: string
   sending: string
   receiving: string
+  /** Mail apps over the IMAP/SMTP gateway: "off", or "on" with the host mail apps use. */
+  imap: string
   /** Addresses that have stored mail, each a separate mailbox. */
   mailboxes: string[]
 }
@@ -650,15 +679,17 @@ export async function domainStatus({ cf, accountId, zoneId, zoneName, domain, ad
   domain: string
   address: string
 }) {
-  const [version, sending, routing, catchAll, rules, mailboxes] = await Promise.all([
-    deployedWorkerVersion({ cf, accountId, domain }),
+  const [deployed, sending, routing, catchAll, rules, mailboxes, gateway] = await Promise.all([
+    deployedWorker({ cf, accountId, domain }),
     cfCall({ action: 'Email Sending lookup', domain, run: () => cf.emailSending.subdomains.list({ zone_id: zoneId }) }),
     cfCall({ action: 'Email Routing lookup', domain, run: () => cf.emailRouting.get({ zone_id: zoneId }) }),
     cfCall({ action: 'Email Routing catch-all lookup', domain, run: () => cf.emailRouting.rules.catchAlls.get({ zone_id: zoneId }) }),
     listRoutingRules({ cf, zoneId, domain }),
     listMailboxes({ cf, accountId, domain }),
+    findGatewayDomain({ cf, accountId, domain }),
   ])
-  if (version instanceof Error) return version
+  if (deployed instanceof Error) return deployed
+  const version = deployed?.version ?? null
   if (mailboxes instanceof Error) return mailboxes
   if (sending instanceof Error) return sending
   if (routing instanceof Error) return routing
@@ -682,10 +713,17 @@ export async function domainStatus({ cf, accountId, zoneId, zoneName, domain, ad
       : routesAddress
         ? `only ${address}`
         : `off (no routing rule points to the ${WORKER_NAME} Worker)`
+  // A login from before IMAP support cannot read custom domains: report that, do not fail the whole status.
+  const imap = gateway instanceof Error
+    ? `unknown (${gateway.message})`
+    : gateway?.service === WORKER_NAME && deployed?.imap
+      ? `on (${GATEWAY_HOST}, IMAP ${GATEWAY_IMAP_PORT}, SMTP ${GATEWAY_SMTP_PORT})`
+      : 'off'
   const status: DomainStatus = {
     worker,
     sending: !subdomain ? 'off (domain not onboarded)' : subdomain.enabled ? 'ready' : 'pending DNS',
     receiving,
+    imap,
     mailboxes: mailboxes.map((m) => `${decodeMailbox(m)}@${domain}`),
   }
   return status
@@ -745,65 +783,6 @@ function mxHint({ err, domain }: { err: CloudflareApiError | CloudflareAuthError
   })
 }
 
-// ---------------------------------------------------------------------------
-// Pure helpers for R2 keys and metadata
-// ---------------------------------------------------------------------------
-
-export const CLOUDFLARE_FOLDERS = ['inbox', 'sent', 'archive', 'trash'] as const
-export type CloudflareFolder = (typeof CLOUDFLARE_FOLDERS)[number]
-
-/** Newer mail gets a smaller stamp, because R2 lists keys in ascending order. */
-export function newStamp(now = Date.now()): string {
-  return `${String(MAX_STAMP_MS - now).padStart(STAMP_DIGITS, '0')}-${crypto.randomUUID().slice(0, 8)}`
-}
-
-export function stampTime(stamp: string): Date {
-  return new Date(MAX_STAMP_MS - Number(stamp.slice(0, STAMP_DIGITS)))
-}
-
-/** Prefix of one mailbox folder: <domain>/<mailbox>/<folder>/. */
-export function folderPrefix({ domain, mailbox, folder }: { domain: string; mailbox: string; folder: CloudflareFolder }): string {
-  return `${domain}/${mailbox}/${folder}/`
-}
-
-/** Key prefix of one message. The full key adds "<index>". */
-export function stampPrefix({ domain, mailbox, folder, stamp }: { domain: string; mailbox: string; folder: CloudflareFolder; stamp: string }): string {
-  return `${folderPrefix({ domain, mailbox, folder })}${stamp}.`
-}
-
-export function isStamp(value: string): boolean {
-  return STAMP_PATTERN.test(value)
-}
-
-export type MessageLocation = { mailbox: string; folder: CloudflareFolder; stamp: string }
-
-/** Splits <domain>/<mailbox>/<folder>/<stamp>.<index>. Null for objects zele did not write. */
-export function parseObjectKey(key: string): (MessageLocation & { index: string }) | null {
-  const [, mailbox = '', folder = '', name = '', ...rest] = key.split('/')
-  if (rest.length > 0 || decodeMailbox(mailbox) === null || !isCloudflareFolder(folder)) return null
-  const dot = name.indexOf('.')
-  if (dot === -1) return null
-  const stamp = name.slice(0, dot)
-  if (!isStamp(stamp)) return null
-  return { mailbox, folder, stamp, index: name.slice(dot + 1) }
-}
-
-/**
- * Message IDs are "<mailbox>:<folder>:<stamp>". Mailbox and stamp never change; the folder is
- * where the message was when listed, so lookups try it first and then the other folders.
- */
-export function formatThreadId({ mailbox, folder, stamp }: MessageLocation): string {
-  return `${mailbox}:${folder}:${stamp}`
-}
-
-export function parseThreadId(id: string): MessageLocation | null {
-  const parts = id.split(':')
-  if (parts.length !== 3) return null
-  const [mailbox = '', folder = '', stamp = ''] = parts
-  if (decodeMailbox(mailbox) === null || !isCloudflareFolder(folder) || !isStamp(stamp)) return null
-  return { mailbox, folder, stamp }
-}
-
 /**
  * Encoded mailboxes of the domain that hold any mail: one delimited list call per 1000.
  * R2 returns them in key order.
@@ -829,21 +808,3 @@ export async function listMailboxes({ cf, accountId, domain }: { cf: Cloudflare;
   }
 }
 
-export function isCloudflareFolder(value: string): value is CloudflareFolder {
-  return CLOUDFLARE_FOLDERS.some((folder) => folder === value)
-}
-
-/** Header lookup over the header section of a raw message, with folded lines joined. */
-export function rawHeaderGetter(raw: string): (name: string) => string | undefined {
-  const end = raw.search(/\r?\n\r?\n/)
-  const head = end === -1 ? raw : raw.slice(0, end)
-  const lines = head.split(/\r?\n/).reduce<string[]>((acc, line) => {
-    if (/^[ \t]/.test(line) && acc.length > 0) acc[acc.length - 1] += ' ' + line.trim()
-    else acc.push(line)
-    return acc
-  }, [])
-  return (name) => {
-    const line = lines.find((l) => l.slice(0, l.indexOf(':')).trim().toLowerCase() === name)
-    return line?.slice(line.indexOf(':') + 1).trim()
-  }
-}

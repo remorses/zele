@@ -1,9 +1,10 @@
 // CloudflareMailClient against an in-memory R2 bucket that follows the REST list contract
-// (prefix, delimiter, start_after, cursor, per_page, is_truncated). Inbound mail goes through the real WORKER_JS.
+// (prefix, delimiter, start_after, cursor, per_page, is_truncated). Inbound mail goes through the Worker's real email handler.
 
 import type Cloudflare from 'cloudflare'
 import { afterEach, expect, test, vi } from 'vitest'
-import { BUCKET_NAME, WORKER_JS, messageKey, newStamp } from './cloudflare-api.js'
+import { receiveEmail } from '../../domain-worker/src/mail.ts'
+import { BUCKET_NAME, WORKER_VERSION, messageKey, newStamp } from './cloudflare-api.js'
 import { CloudflareMailClient } from './cloudflare-client.js'
 
 const DOMAIN = 'example.com'
@@ -96,19 +97,15 @@ function createFakeR2() {
 
 type FakeR2 = ReturnType<typeof createFakeR2>
 
-let workerModule: Promise<{ default: { email: (message: unknown, env: unknown) => Promise<void> } }> | null = null
-
 /** Delivers one message through the real Worker at a fixed clock time. */
 async function deliver(r2: FakeR2, { rcpt, mailFrom, headers, at }: { rcpt: string; mailFrom: string; headers: Record<string, string>; at: number }) {
-  workerModule ??= import(`data:text/javascript,${encodeURIComponent(WORKER_JS)}`)
-  const worker = await workerModule
   const raw = Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join('\r\n') + '\r\n\r\nbody'
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(at)
-  await worker.default.email(
-    { from: mailFrom, to: rcpt, headers: new Headers(headers), raw: new Response(raw).body, setReject: () => {} },
+  await receiveEmail(
+    { from: mailFrom, to: rcpt, headers: new Headers(headers), raw: new Response(raw).body!, setReject: () => {} },
     {
-      ZELE_WORKER_VERSION: '4',
+      ZELE_WORKER_VERSION: String(WORKER_VERSION),
       MAIL: {
         put: async (key: string, body: ArrayBuffer, options: { customMetadata?: Record<string, string> }) => {
           r2.objects.set(key, { body: new Uint8Array(body), customMetadata: options.customMetadata })

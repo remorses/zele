@@ -12,7 +12,9 @@
 // finds the mailboxes, then each is listed and the results are merged by stamp.
 // R2 can only narrow a list by key prefix. Filters run here, on the key index of each listed
 // object, so a filtered list costs one call per LIST_BATCH scanned messages per mailbox.
-// There is no unread or star state: every stored message counts as read.
+// There is no unread or star state here: every stored message counts as read. Mail apps that use the
+// IMAP gateway keep their flags in the Worker's Durable Object (docs/imap-gateway.md), not in R2.
+// drafts/ holds only what mail apps save; the CLI has no draft commands for custom domains.
 
 import { randomUUID } from 'node:crypto'
 import type Cloudflare from 'cloudflare'
@@ -146,6 +148,7 @@ function labelsFor(folder: CloudflareFolder): string[] {
   if (folder === 'inbox') return ['INBOX']
   if (folder === 'sent') return ['SENT']
   if (folder === 'trash') return ['TRASH']
+  if (folder === 'drafts') return ['DRAFT']
   return []
 }
 
