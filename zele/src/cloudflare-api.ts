@@ -62,7 +62,7 @@ const BUCKET_MARKER_KEY = '.zele'
  * Bump only when WORKER_JS changes (domain-worker/ builds it). Setup redeploys older Workers and
  * refuses to downgrade newer ones. Keep ZELE_WORKER_VERSION in domain-worker/wrangler.jsonc the same.
  */
-export const WORKER_VERSION = 6
+export const WORKER_VERSION = 7
 const WORKER_VERSION_BINDING = 'ZELE_WORKER_VERSION'
 const WORKER_COMPATIBILITY_DATE = '2026-11-01'
 
@@ -463,19 +463,28 @@ export type AppPassword = { id: string; address: string; name: string; created: 
 
 /** App passwords of the domain, oldest first. Only the names and dates: the secrets are not stored. */
 export async function listAppPasswords({ cf, accountId, domain }: { cf: Cloudflare; accountId: string; domain: string }): Promise<AppPassword[] | CloudflareApiError | CloudflareAuthError> {
-  const page = await cfCall({
-    action: 'R2 list',
-    domain,
-    run: () => cf.r2.buckets.objects.list(BUCKET_NAME, { account_id: accountId, prefix: appPasswordPrefix({ domain }), per_page: 1000 }),
-  })
-  if (page instanceof Error) return page
+  const keys: string[] = []
+  let cursor: string | undefined
+  while (true) {
+    const page = await cfCall({
+      action: 'R2 list',
+      domain,
+      run: () => cf.r2.buckets.objects.list(BUCKET_NAME, { account_id: accountId, prefix: appPasswordPrefix({ domain }), per_page: 1000, cursor }),
+    })
+    if (page instanceof Error) return page
+    keys.push(...page.result.map((object) => object.key ?? ''))
+    // is_truncated is in the REST response but not in the SDK type.
+    const info = page.result_info as { cursor?: string; is_truncated?: boolean } | undefined
+    if (!info?.is_truncated || !info.cursor) break
+    cursor = info.cursor
+  }
   const passwords: AppPassword[] = []
-  for (const object of page.result) {
-    const parsed = parseAppPasswordKey(object.key ?? '')
+  for (const key of keys) {
+    const parsed = parseAppPasswordKey(key)
     const local = parsed ? decodeMailbox(parsed.mailbox) : null
     if (!parsed || local === null) continue
     const record = await cf.r2.buckets.objects
-      .get(object.key ?? '', { account_id: accountId, bucket_name: BUCKET_NAME })
+      .get(key, { account_id: accountId, bucket_name: BUCKET_NAME })
       .then((response) => response.json() as Promise<Partial<AppPasswordRecord>>)
       .catch((err: unknown) => cloudflareError({ action: 'R2 read', domain, err }))
     if (record instanceof Error) return record
