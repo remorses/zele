@@ -12,5 +12,5 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Mailbox"] }],
   "send_email": [{ "name": "EMAIL" }],
   "ratelimits": [{ "name": "RPC_LIMITER", "namespace_id": "7301", "simple": { "limit": 1000, "period": 60 } }],
-  "vars": { "ZELE_WORKER_VERSION": "6" }
+  "vars": { "ZELE_WORKER_VERSION": "7" }
 }

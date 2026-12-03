@@ -29,13 +29,18 @@ const SCHEMA = `
     folder TEXT NOT NULL, uid INTEGER NOT NULL, stamp TEXT NOT NULL, modseq INTEGER NOT NULL, PRIMARY KEY (folder, uid)
   ) WITHOUT ROWID;
   CREATE INDEX IF NOT EXISTS ExpungedModseq ON Expunged (folder, modseq);
-  CREATE TABLE IF NOT EXISTS Submission (messageId TEXT PRIMARY KEY, state TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS Delivery (
+    messageId TEXT NOT NULL, recipient TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (messageId, recipient)
+  ) WITHOUT ROWID;
 `
 
 /** A poll lists only this many of the newest keys of a folder: one R2 call that finds new mail. */
 const TOP_CHECK_KEYS = 50
-/** A full compare with R2 finds what the CLI moved or deleted. It reads every index row, so it runs rarely. */
-const FULL_SYNC_INTERVAL_MS = 15 * 60_000
+/**
+ * A full compare with R2 finds what the CLI moved or deleted. It reads every index row of the folder, and
+ * Workers Free allows 5 million rows read per day, so it runs rarely.
+ */
+const FULL_SYNC_INTERVAL_MS = 60 * 60_000
 const R2_LIST_PAGE = 1000
 export const SNAPSHOT_PAGE = 5000
 /** SQLite in Durable Objects allows 100 bound parameters per query. */
@@ -43,15 +48,16 @@ const SQL_PARAM_CHUNK = 50
 /** An index nobody used for this long is deleted (storage is billed). It is rebuilt from R2 on the next call. */
 const INDEX_TTL_MS = 90 * 24 * 60 * 60_000
 const ALARM_REFRESH_MS = 24 * 60 * 60_000
-/** How long a submitted Message-ID blocks a second submit. */
-const SUBMISSION_TTL_MS = 7 * 24 * 60 * 60_000
+/** How long a delivery of a Message-ID to a recipient blocks a second one. */
+const DELIVERY_TTL_MS = 7 * 24 * 60 * 60_000
 
 export type Scope = { domain: string; mailbox: string }
 export type Folder = { name: CloudflareFolder; uidValidity: number; uidNext: number; highestModseq: number; total: number; unseen: number }
-export type Entry = { uid: number; key: string; size: number; date: string; flags: string[]; modseq: number }
+export type Entry = { uid: number; size: number; date: string; flags: string[]; modseq: number }
 export type Located = { uid: number; stamp: string; key: string; size: number; flags: string[] }
 /** sending: a submit holds the claim now. sent: Cloudflare accepted it. uncertain: acceptance is unknown. */
-export type SubmissionState = 'sending' | 'sent' | 'uncertain'
+export type DeliveryState = 'sending' | 'sent' | 'uncertain'
+export type DeliveryOutcome = 'sent' | 'uncertain' | 'refused'
 
 type FolderRow = Folder & { syncedAt: number }
 type MessageRow = { uid: number; stamp: string; key: string; size: number; flags: string; modseq: number }
@@ -68,7 +74,11 @@ function toFolder({ syncedAt: _syncedAt, ...folder }: FolderRow): Folder {
 }
 
 function toEntry(row: MessageRow): Entry {
-  return { uid: row.uid, key: row.key, size: row.size, date: stampTime(row.stamp).toISOString(), flags: decodeFlags(row.flags), modseq: row.modseq }
+  return { uid: row.uid, size: row.size, date: stampTime(row.stamp).toISOString(), flags: decodeFlags(row.flags), modseq: row.modseq }
+}
+
+function toLocated(row: MessageRow): Located {
+  return { uid: row.uid, stamp: row.stamp, key: row.key, size: row.size, flags: decodeFlags(row.flags) }
 }
 
 function chunks<T>(items: T[], size: number): T[][] {
@@ -86,11 +96,13 @@ export class Mailbox extends DurableObject<Env> {
 
   // ── RPC, called by worker.ts ──
 
-  async folders({ scope }: { scope: Scope }): Promise<Folder[]> {
+  /** Every folder, or only one (IMAP STATUS), each brought up to date with R2 first. */
+  async folders({ scope, folder }: { scope: Scope; folder?: CloudflareFolder }): Promise<Folder[]> {
     await this.open()
-    // The five R2 listings run together; each folder's index change is its own synchronous step.
-    await Promise.all(CLOUDFLARE_FOLDERS.map((folder) => this.refresh({ scope, folder })))
-    return CLOUDFLARE_FOLDERS.map((folder) => toFolder(this.folderRow(folder)))
+    const wanted = folder ? [folder] : [...CLOUDFLARE_FOLDERS]
+    // The R2 listings run together; each folder's index change is its own synchronous step.
+    await Promise.all(wanted.map((name) => this.refresh({ scope, folder: name })))
+    return wanted.map((name) => toFolder(this.folderRow(name)))
   }
 
   /**
@@ -125,15 +137,22 @@ export class Mailbox extends DurableObject<Env> {
     })
   }
 
-  /** Index rows of the given uids, or of every message flagged \Deleted (for EXPUNGE). */
-  async locate({ folder, uids, deletedOnly = false }: { folder: CloudflareFolder; uids?: number[]; deletedOnly?: boolean }): Promise<Located[]> {
+  /** Index rows of the given uids: where their bytes are in R2, and their flags. */
+  async locate({ folder, uids }: { folder: CloudflareFolder; uids: number[] }): Promise<Located[]> {
     await this.open()
-    const rows = uids
-      ? this.rowsByUid({ folder, uids })
-      : this.sql.exec<MessageRow>('SELECT uid, stamp, key, size, flags, modseq FROM Message WHERE folder = ? ORDER BY uid', folder).toArray()
-    return rows
-      .map((row) => ({ uid: row.uid, stamp: row.stamp, key: row.key, size: row.size, flags: decodeFlags(row.flags) }))
-      .filter((row) => !deletedOnly || row.flags.includes(FLAG_DELETED))
+    return this.rowsByUid({ folder, uids }).map(toLocated)
+  }
+
+  /** At most limit messages flagged \Deleted, lowest uids first, for EXPUNGE. With uids: only among those. */
+  async locateDeleted({ folder, uids, limit }: { folder: CloudflareFolder; uids?: number[]; limit: number }): Promise<Located[]> {
+    await this.open()
+    if (uids) return this.rowsByUid({ folder, uids }).map(toLocated).filter((row) => row.flags.includes(FLAG_DELETED)).slice(0, limit)
+    // Flags are stored space-separated, so a padded search matches the whole flag only.
+    const rows = this.sql.exec<MessageRow>(
+      "SELECT uid, stamp, key, size, flags, modseq FROM Message WHERE folder = ? AND instr(' ' || flags || ' ', ?) > 0 ORDER BY uid LIMIT ?",
+      folder, ` ${FLAG_DELETED} `, limit,
+    ).toArray()
+    return rows.map(toLocated)
   }
 
   /** Indexes a message the Worker just wrote to R2. Returns the uid it already has when a sync found it first. */
@@ -174,27 +193,37 @@ export class Mailbox extends DurableObject<Env> {
   }
 
   /**
-   * Claims a Message-ID for one submit. Null: the claim is ours. Else the state an earlier submit of the
-   * same mail left, and this one must not send. A claim is never taken twice, so one mail is sent once.
+   * Claims the delivery of one message to each recipient, for one submit. For every recipient: null when the
+   * claim is new (this submit sends), else the state an earlier submit left (this submit must not send).
+   * A (Message-ID, recipient) pair is claimed once, so one mail reaches one recipient at most once, while a
+   * mail app can still send the same message to more recipients in a later transaction.
    */
-  async claimSend({ messageId }: { messageId: string }): Promise<SubmissionState | null> {
+  async claimSend({ messageId, recipients }: { messageId: string; recipients: string[] }): Promise<Array<{ recipient: string; earlier: DeliveryState | null }>> {
     await this.open()
     const now = Date.now()
-    this.sql.exec('DELETE FROM Submission WHERE at < ?', now - SUBMISSION_TTL_MS)
-    const earlier = this.sql.exec<{ state: SubmissionState }>('SELECT state FROM Submission WHERE messageId = ?', messageId).toArray()[0]
-    if (earlier) return earlier.state
-    this.sql.exec('INSERT INTO Submission (messageId, state, at) VALUES (?, ?, ?)', messageId, 'sending', now)
-    return null
+    return this.ctx.storage.transactionSync(() => {
+      this.sql.exec('DELETE FROM Delivery WHERE at < ?', now - DELIVERY_TTL_MS)
+      return recipients.map((recipient) => {
+        const earlier = this.sql.exec<{ state: DeliveryState }>('SELECT state FROM Delivery WHERE messageId = ? AND recipient = ?', messageId, recipient).toArray()[0]
+        if (earlier) return { recipient, earlier: earlier.state }
+        this.sql.exec('INSERT INTO Delivery (messageId, recipient, state, at) VALUES (?, ?, ?, ?)', messageId, recipient, 'sending', now)
+        return { recipient, earlier: null }
+      })
+    })
   }
 
   /**
-   * Ends a claim. refused: Cloudflare took nothing, so the same mail may be submitted again.
-   * uncertain stays claimed: a retry could send a mail twice that was in fact delivered.
+   * Ends claims. refused: Cloudflare took nothing for that recipient, so it may be tried again.
+   * uncertain stays claimed: a retry could deliver a mail twice that did in fact arrive.
    */
-  async settleSend({ messageId, outcome }: { messageId: string; outcome: 'sent' | 'uncertain' | 'refused' }): Promise<void> {
+  async settleSend({ messageId, results }: { messageId: string; results: Array<{ recipient: string; outcome: DeliveryOutcome }> }): Promise<void> {
     await this.open()
-    if (outcome === 'refused') this.sql.exec('DELETE FROM Submission WHERE messageId = ?', messageId)
-    else this.sql.exec('UPDATE Submission SET state = ? WHERE messageId = ?', outcome, messageId)
+    this.ctx.storage.transactionSync(() => {
+      for (const { recipient, outcome } of results) {
+        if (outcome === 'refused') this.sql.exec('DELETE FROM Delivery WHERE messageId = ? AND recipient = ?', messageId, recipient)
+        else this.sql.exec('UPDATE Delivery SET state = ? WHERE messageId = ? AND recipient = ?', outcome, messageId, recipient)
+      }
+    })
   }
 
   async alarm(): Promise<void> {

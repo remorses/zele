@@ -25,9 +25,9 @@ import {
   type AppPasswordRecord,
   type CloudflareFolder,
 } from '../../zele/src/mail-keys.ts'
-import { prepareOutgoing, receiveEmail } from './mail.ts'
+import { deliveryNotice, prepareOutgoing, receiveEmail, type FailedRecipient } from './mail.ts'
 import type { Mailbox, Scope } from './mailbox.ts'
-import { FLAG_SEEN, normalizeFlag } from './mailbox-index.ts'
+import { normalizeFlag } from './mailbox-index.ts'
 
 export { Mailbox } from './mailbox.ts'
 
@@ -39,6 +39,12 @@ const MAX_UIDS = 5000
 const MAX_MOVE_UIDS = 100
 /** R2 deletes up to 1000 keys in one call. */
 const MAX_EXPUNGE_UIDS = 1000
+/** Messages in one /bodies call. Each is one R2 read; the caller sizes a call to its own memory. */
+const MAX_BODIES_UIDS = 100
+/** Largest head a /bodies call can ask for: enough for any real header section. */
+const MAX_HEAD_BYTES = 256 * 1024
+/** Frame length of a uid that no longer exists. */
+const MISSING_FRAME = 0xffffffff
 const MAX_FLAGS = 32
 /** Bytes read from the start of a raw message to build its key index. */
 const HEADER_SCAN_BYTES = 64 * 1024
@@ -92,20 +98,10 @@ function flagList(value: unknown): string[] | null {
 
 // ── Auth ──
 
+type Credentials = { address: string; scope: Scope; secret: string; key: string }
+
 /** Stored hashes of passwords that were checked a moment ago, by R2 key. */
 const authCache = new Map<string, { hash: string; until: number }>()
-
-async function storedHash({ env, key }: { env: Env; key: string }): Promise<string | null> {
-  const cached = authCache.get(key)
-  if (cached && cached.until > Date.now()) return cached.hash
-  authCache.delete(key)
-  const object = await env.MAIL.get(key)
-  if (!object) return null
-  const record = await object.json<AppPasswordRecord>().catch(() => null)
-  if (!record || typeof record.hash !== 'string') return null
-  authCache.set(key, { hash: record.hash, until: Date.now() + AUTH_CACHE_MS })
-  return record.hash
-}
 
 function sameHash(a: string, b: string): boolean {
   const encoder = new TextEncoder()
@@ -114,27 +110,50 @@ function sameHash(a: string, b: string): boolean {
   return left.byteLength === right.byteLength && crypto.subtle.timingSafeEqual(left, right)
 }
 
-/** The mailbox of the Basic credentials, or a 401. The address alone selects the mailbox; the password proves it. */
-async function authenticate({ request, env }: { request: Request; env: Env }): Promise<Session | Response> {
-  const denied = fail(401, 'unauthorized', 'Wrong address or app password', { 'www-authenticate': 'Basic realm="zele mail"' })
+/** The Basic credentials of a request, or null when they cannot be an address and an app password. No I/O. */
+function parseCredentials(request: Request): Credentials | null {
   const header = request.headers.get('authorization') ?? ''
-  if (!/^basic /i.test(header)) return denied
+  if (!/^basic /i.test(header)) return null
   const binary = errore.try(() => atob(header.slice('basic '.length).trim()))
-  if (binary instanceof Error) return denied
+  if (binary instanceof Error) return null
   const decoded = new TextDecoder().decode(Uint8Array.from(binary, (char) => char.charCodeAt(0)))
   const colon = decoded.indexOf(':')
-  if (colon <= 0) return denied
+  if (colon <= 0) return null
   const address = decoded.slice(0, colon).trim().toLowerCase()
   const password = parseAppPassword(decoded.slice(colon + 1))
   const domain = address.slice(address.lastIndexOf('@') + 1)
   const mailbox = encodeMailbox(address)
-  // Malformed credentials stop here, before any R2 read.
-  if (!password || mailbox === null || !DOMAIN_PATTERN.test(domain)) return denied
+  if (!password || mailbox === null || !DOMAIN_PATTERN.test(domain)) return null
+  return { address, scope: { domain, mailbox }, secret: password.secret, key: appPasswordKey({ domain, mailbox, id: password.id }) }
+}
 
-  const stored = await storedHash({ env, key: appPasswordKey({ domain, mailbox, id: password.id }) })
-  if (stored === null || !sameHash(await hashAppSecret(password.secret), stored)) return denied
-  const scope = { domain, mailbox }
-  return { address, scope, stub: env.MAILBOX.get(env.MAILBOX.idFromName(`${domain}/${mailbox}`)) }
+/**
+ * The mailbox of the request's credentials, or the 401 or 429 to answer. The address alone selects the
+ * mailbox; the password proves it.
+ *
+ * The rate limit counts only requests that need an R2 read to check a password: unknown, wrong or not yet
+ * cached ones. Every mail app reaches this Worker through the gateway, so they all share its IP; a limit
+ * on all requests would let one busy mailbox, or failed logins for this domain, lock out the others.
+ */
+async function authenticate({ request, env }: { request: Request; env: Env }): Promise<Session | Response> {
+  const denied = fail(401, 'unauthorized', 'Wrong address or app password', { 'www-authenticate': 'Basic realm="zele mail"' })
+  const credentials = parseCredentials(request)
+  // Malformed credentials stop here, before any R2 read.
+  if (!credentials) return denied
+  const given = await hashAppSecret(credentials.secret)
+  const cached = authCache.get(credentials.key)
+  const known = cached && cached.until > Date.now() && sameHash(given, cached.hash)
+  if (!known) {
+    const ip = request.headers.get('cf-connecting-ip') ?? 'unknown'
+    const { success } = await env.RPC_LIMITER.limit({ key: ip })
+    if (!success) return fail(429, 'rate_limited', 'Too many requests', { 'retry-after': String(RETRY_AFTER_SECONDS) })
+    const object = await env.MAIL.get(credentials.key)
+    const record = object ? await object.json<AppPasswordRecord>().catch(() => null) : null
+    if (!record || typeof record.hash !== 'string' || !sameHash(given, record.hash)) return denied
+    authCache.set(credentials.key, { hash: record.hash, until: Date.now() + AUTH_CACHE_MS })
+  }
+  const { address, scope } = credentials
+  return { address, scope, stub: env.MAILBOX.get(env.MAILBOX.idFromName(`${scope.domain}/${scope.mailbox}`)) }
 }
 
 // ── POST /rpc ──
@@ -144,7 +163,11 @@ async function rpc({ request, env, session }: { request: Request; env: Env; sess
   if (typeof input !== 'object' || input === null || Array.isArray(input)) return bad('The body must be a JSON object with an op field')
   const body = input as Record<string, unknown>
   const { scope, stub } = session
-  if (body.op === 'folders') return json({ address: session.address, folders: await stub.folders({ scope }) })
+  if (body.op === 'folders') {
+    const only = body.folder === undefined ? undefined : folderOf(body.folder)
+    if (only === null) return fail(404, 'not_found', `Unknown folder ${String(body.folder)}`)
+    return json({ address: session.address, folders: await stub.folders({ scope, folder: only }) })
+  }
 
   const folder = folderOf(body.folder)
   if (!folder) return fail(404, 'not_found', `Unknown folder ${String(body.folder)}`)
@@ -178,7 +201,7 @@ async function rpc({ request, env, session }: { request: Request; env: Env; sess
     const uids = body.uids === undefined ? undefined : uidList(body.uids, MAX_EXPUNGE_UIDS)
     if (uids === null) return bad(`expunge takes at most ${MAX_EXPUNGE_UIDS} uids per call`)
     // R2 first: a crash after it leaves index rows without a message, which the next full sync removes.
-    const doomed = (await stub.locate({ folder, uids, deletedOnly: true })).slice(0, MAX_EXPUNGE_UIDS)
+    const doomed = await stub.locateDeleted({ folder, uids, limit: MAX_EXPUNGE_UIDS })
     if (doomed.length > 0) await env.MAIL.delete(doomed.map((row) => row.key))
     return json({ gone: await stub.remove({ folder, uids: doomed.map((row) => row.uid) }) })
   }
@@ -219,14 +242,46 @@ async function readMessage(request: Request): Promise<Uint8Array | Response> {
   return raw
 }
 
-async function body({ url, env, session }: { url: URL; env: Env; session: Session }): Promise<Response> {
-  const key = url.searchParams.get('key') ?? ''
-  const { domain, mailbox } = session.scope
-  // The key comes from the caller: it must be a message of the mailbox this password opens.
-  if (!key.startsWith(`${domain}/${mailbox}/`) || !parseObjectKey(key)) return fail(403, 'forbidden', 'This key is not in your mailbox')
-  const object = await env.MAIL.get(key)
-  if (!object) return fail(404, 'not_found', 'This message no longer exists')
-  return new Response(object.body, { headers: { 'content-type': 'message/rfc822', 'content-length': String(object.size) } })
+/**
+ * Many messages in one response, so a mail app sync costs few Worker requests. A stream of frames in the
+ * order of the request: uid (u32), length (u32), then the bytes. See docs/imap-gateway.md.
+ */
+async function bodies({ request, env, ctx, session }: { request: Request; env: Env; ctx: ExecutionContext; session: Session }): Promise<Response> {
+  const input: unknown = await request.json().catch(() => null)
+  const body = typeof input === 'object' && input !== null ? (input as Record<string, unknown>) : {}
+  const folder = folderOf(body.folder)
+  const uids = uidList(body.uids, MAX_BODIES_UIDS)
+  const head = body.head === undefined ? undefined : natural(body.head)
+  if (!folder) return fail(404, 'not_found', `Unknown folder ${String(body.folder)}`)
+  if (!uids || head === null || head === 0 || (head !== undefined && head > MAX_HEAD_BYTES)) {
+    return bad(`bodies needs 1 to ${MAX_BODIES_UIDS} uids and an optional head of 1 to ${MAX_HEAD_BYTES} bytes`)
+  }
+  const located = new Map((await session.stub.locate({ folder, uids })).map((row) => [row.uid, row]))
+
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
+  const writer = writable.getWriter()
+  const frame = (uid: number, length: number) => {
+    const header = new DataView(new ArrayBuffer(8))
+    header.setUint32(0, uid)
+    header.setUint32(4, length)
+    return new Uint8Array(header.buffer)
+  }
+  const pump = async () => {
+    for (const uid of uids) {
+      const row = located.get(uid)
+      const object = row ? await env.MAIL.get(row.key, head === undefined ? undefined : { range: { offset: 0, length: head } }) : null
+      if (!object) {
+        await writer.write(frame(uid, MISSING_FRAME))
+        continue
+      }
+      await writer.write(frame(uid, head === undefined ? object.size : Math.min(head, object.size)))
+      for await (const chunk of object.body) await writer.write(chunk)
+    }
+    await writer.close()
+  }
+  // The response starts now; a failure in the middle ends the stream inside a frame, which the caller treats as an error.
+  ctx.waitUntil(pump().catch((cause: unknown) => writer.abort(cause)))
+  return new Response(readable, { headers: { 'content-type': 'application/octet-stream' } })
 }
 
 async function append({ request, url, env, session, folder }: { request: Request; url: URL; env: Env; session: Session; folder: CloudflareFolder }): Promise<Response> {
@@ -250,9 +305,10 @@ async function append({ request, url, env, session, folder }: { request: Request
 /**
  * Sends a message a mail app submitted. One Cloudflare send per recipient, because the raw-message API takes one.
  * No Sent copy is filed here: mail apps save their own with IMAP APPEND, a second copy would be a duplicate.
- * Never retried, and the Message-ID is claimed first, so one message is not sent twice. See docs/send-safety.md.
+ * Never retried, and each (Message-ID, recipient) pair is claimed first, so one message reaches one recipient
+ * at most once. See docs/send-safety.md.
  */
-async function submit({ request, url, env, session }: { request: Request; url: URL; env: Env; session: Session }): Promise<Response> {
+async function submit({ request, url, env, ctx, session }: { request: Request; url: URL; env: Env; ctx: ExecutionContext; session: Session }): Promise<Response> {
   const from = (url.searchParams.get('from') ?? '').trim().toLowerCase()
   const recipients = [...new Set(url.searchParams.getAll('to').map((address) => address.trim().toLowerCase()))]
   if (from !== session.address) return fail(403, 'forbidden', `This app password can only send as ${session.address}`)
@@ -262,59 +318,86 @@ async function submit({ request, url, env, session }: { request: Request; url: U
   const raw = await readMessage(request)
   if (raw instanceof Response) return raw
   const outgoing = prepareOutgoing({ raw, domain: session.scope.domain })
+  if (outgoing instanceof Error) return bad(outgoing.message)
   // Exactly one From mailbox, and it is ours. The display name can be anything.
   if (outgoing.from.length !== 1 || outgoing.from[0] !== session.address) return fail(403, 'forbidden', `The From header must be exactly ${session.address}`)
-  const earlier = await session.stub.claimSend({ messageId: outgoing.messageId })
-  if (earlier === 'sent') return fail(409, 'duplicate', 'This message was already sent')
-  // sending (another submit holds the claim, or a Worker died while it sent) and uncertain: never say "sent".
-  if (earlier !== null) return fail(502, 'send_uncertain', 'An earlier submit of this message has an unknown result. It is not sent again.')
 
-  const accepted: string[] = []
-  const refused: Array<{ address: string; reason: string }> = []
-  const uncertain: string[] = []
-  for (const recipient of recipients) {
+  // Once claimed, the sends must run to the end and be recorded, also when the gateway connection drops.
+  const delivery = deliver({ env, session, from, recipients, outgoing })
+  ctx.waitUntil(delivery)
+  const { accepted, refused, unknown, fresh } = await delivery
+
+  if (accepted.length > 0) {
+    const notes = [
+      refused.length > 0 ? `Not sent to: ${refused.map((entry) => entry.address).join(', ')}` : '',
+      unknown.length > 0 ? `Delivery unknown for: ${unknown.join(', ')}` : '',
+    ].filter(Boolean)
+    // Nothing new went out: the mail app repeated a submit that was already done.
+    if (fresh === 0 && notes.length === 0) return fail(409, 'duplicate', 'This message was already sent')
+    return json({ accepted, rejected: [...refused.map((entry) => entry.address), ...unknown], message: notes.length > 0 ? notes.join('. ') : undefined })
+  }
+  // Unknown beats refused: when any recipient may have got the mail, never say that it failed for sure.
+  if (unknown.length > 0) return fail(502, 'send_uncertain', 'Cloudflare did not confirm the send. The message may or may not have been sent. It is not sent again.')
+  return fail(422, 'send_rejected', refused[0]?.reason ?? 'Cloudflare refused the message')
+}
+
+type Outgoing = Exclude<ReturnType<typeof prepareOutgoing>, Error>
+
+/**
+ * Claims, sends and records one submit. accepted holds recipients that have the mail (from this submit or
+ * an earlier one), unknown those whose result is not known (now, or a claim an earlier submit never ended).
+ * fresh counts the sends this call made. When only some recipients got the mail, a notice is filed in the inbox.
+ */
+async function deliver({ env, session, from, recipients, outgoing }: { env: Env; session: Session; from: string; recipients: string[]; outgoing: Outgoing }) {
+  const claims = await session.stub.claimSend({ messageId: outgoing.messageId, recipients })
+  const accepted = claims.filter((claim) => claim.earlier === 'sent').map((claim) => claim.recipient)
+  const unknown = claims.filter((claim) => claim.earlier === 'sending' || claim.earlier === 'uncertain').map((claim) => claim.recipient)
+  const refused: FailedRecipient[] = []
+  const results: Array<{ recipient: string; outcome: 'sent' | 'uncertain' | 'refused' }> = []
+  for (const { recipient } of claims.filter((claim) => claim.earlier === null)) {
     const error = await env.EMAIL.send(new EmailMessage(from, recipient, new Response(outgoing.wire).body!)).then(
       () => null,
       (cause: unknown) => (cause instanceof Error ? cause : new Error(String(cause))),
     )
     const code = error && 'code' in error ? String(error.code) : ''
-    if (!error) accepted.push(recipient)
-    else if (code.startsWith('E_') && !UNCERTAIN_SEND_CODES.has(code)) refused.push({ address: recipient, reason: `${code}: ${error.message}` })
-    else uncertain.push(recipient)
+    if (!error) {
+      accepted.push(recipient)
+      results.push({ recipient, outcome: 'sent' })
+    } else if (code.startsWith('E_') && !UNCERTAIN_SEND_CODES.has(code)) {
+      refused.push({ address: recipient, reason: `${code}: ${error.message}` })
+      results.push({ recipient, outcome: 'refused' })
+    } else {
+      unknown.push(recipient)
+      results.push({ recipient, outcome: 'uncertain' })
+    }
   }
+  // A failure to record leaves the claims as "sending": a later submit then gets "unknown", never a second send.
+  await session.stub.settleSend({ messageId: outgoing.messageId, results }).catch((cause: unknown) => console.error('zele-domain-mail settleSend failed', cause))
 
-  if (accepted.length > 0) {
-    // The mail is out: a failure to record that must not turn the answer into an error. The claim then
-    // stays "sending", and a second submit of this message gets send_uncertain, never a second send.
-    await session.stub.settleSend({ messageId: outgoing.messageId, outcome: 'sent' }).catch((cause: unknown) => console.error('zele-domain-mail settleSend failed', cause))
-    const notes = [
-      refused.length > 0 ? `Not sent to: ${refused.map((entry) => entry.address).join(', ')}` : '',
-      uncertain.length > 0 ? `Delivery unknown for: ${uncertain.join(', ')}` : '',
-    ].filter(Boolean)
-    return json({ accepted, rejected: [...refused.map((entry) => entry.address), ...uncertain], message: notes.length > 0 ? notes.join('. ') : undefined })
+  const sentNow = results.filter((result) => result.outcome === 'sent').length
+  if (accepted.length > 0 && results.some((result) => result.outcome !== 'sent')) {
+    // The mail is out for some: the notice must not turn the answer into an error.
+    await fileNotice({ env, session, outgoing, accepted, refused, unknown }).catch((cause: unknown) => console.error('zele-domain-mail delivery notice failed', cause))
   }
-  // Unknown beats refused: when any recipient may have got the mail, the claim stays and nothing is sent again.
-  if (uncertain.length > 0) {
-    await session.stub.settleSend({ messageId: outgoing.messageId, outcome: 'uncertain' })
-    return fail(502, 'send_uncertain', 'Cloudflare did not confirm the send. The message may or may not have been sent.')
-  }
-  await session.stub.settleSend({ messageId: outgoing.messageId, outcome: 'refused' })
-  return fail(422, 'send_rejected', refused[0]?.reason ?? 'Cloudflare refused the message')
+  return { accepted, refused, unknown, fresh: sentNow }
 }
 
-async function route({ request, env }: { request: Request; env: DeployedEnv }): Promise<Response> {
-  if (!hasImapBindings(env)) return fail(404, 'not_found', 'IMAP access is not enabled')
-  const ip = request.headers.get('cf-connecting-ip') ?? 'unknown'
-  const { success } = await env.RPC_LIMITER.limit({ key: ip })
-  if (!success) return fail(429, 'rate_limited', 'Too many requests', { 'retry-after': String(RETRY_AFTER_SECONDS) })
+/** Stores the delivery notice as new inbox mail. The next poll of a mail app shows it, unread. */
+async function fileNotice({ env, session, outgoing, accepted, refused, unknown }: { env: Env; session: Session; outgoing: Outgoing; accepted: string[]; refused: FailedRecipient[]; unknown: string[] }) {
+  const notice = deliveryNotice({ address: session.address, domain: session.scope.domain, subject: outgoing.subject, messageId: outgoing.messageId, accepted, refused, unknown, now: new Date() })
+  const key = messageKey({ ...session.scope, folder: 'inbox', stamp: newStamp(), get: (name) => notice.headers[name], envelope: { rt: session.address } })
+  await env.MAIL.put(key, notice.raw, { httpMetadata: { contentType: 'message/rfc822' }, customMetadata: { v: env.ZELE_WORKER_VERSION } })
+}
 
+async function route({ request, env, ctx }: { request: Request; env: DeployedEnv; ctx: ExecutionContext }): Promise<Response> {
+  if (!hasImapBindings(env)) return fail(404, 'not_found', 'IMAP access is not enabled')
   const session = await authenticate({ request, env })
   if (session instanceof Response) return session
   const url = new URL(request.url)
   const [, root, rest, ...more] = url.pathname.split('/')
   if (request.method === 'POST' && url.pathname === '/rpc') return rpc({ request, env, session })
-  if (request.method === 'GET' && url.pathname === '/body') return body({ url, env, session })
-  if (request.method === 'POST' && url.pathname === '/submit') return submit({ request, url, env, session })
+  if (request.method === 'POST' && url.pathname === '/bodies') return bodies({ request, env, ctx, session })
+  if (request.method === 'POST' && url.pathname === '/submit') return submit({ request, url, env, ctx, session })
   if (request.method === 'PUT' && root === 'append' && more.length === 0) {
     const folder = folderOf(rest)
     if (!folder) return fail(404, 'not_found', `Unknown folder ${String(rest)}`)
@@ -325,8 +408,8 @@ async function route({ request, env }: { request: Request; env: DeployedEnv }): 
 
 export default {
   email: receiveEmail,
-  async fetch(request, env): Promise<Response> {
-    const response = await route({ request, env }).catch((cause: unknown) => {
+  async fetch(request, env, ctx): Promise<Response> {
+    const response = await route({ request, env, ctx }).catch((cause: unknown) => {
       console.error('zele-domain-mail request failed', cause)
       return fail(500, 'internal', 'Internal error')
     })

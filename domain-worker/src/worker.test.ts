@@ -32,6 +32,23 @@ test('gateway API flow', async () => {
     const response = await call('/rpc', { method: 'POST', body: JSON.stringify(body) })
     return { status: response.status, data: (await response.json()) as any }
   }
+  /** The frames of a /bodies answer: uid to bytes, or null for a uid that does not exist. */
+  const bodies = async (body: Record<string, unknown>) => {
+    const response = await call('/bodies', { method: 'POST', body: JSON.stringify(body) })
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    const view = new DataView(bytes.buffer)
+    const frames: Array<[number, string | null]> = []
+    for (let offset = 0; offset < bytes.length; ) {
+      const uid = view.getUint32(offset)
+      const length = view.getUint32(offset + 4)
+      offset += 8
+      if (length === 0xffffffff) frames.push([uid, null])
+      else frames.push([uid, new TextDecoder().decode(bytes.subarray(offset, (offset += length)))])
+    }
+    return frames
+  }
+  /** R2 keys of a folder, newest message first. */
+  const keys = async (folder: string) => (await env.MAIL.list({ prefix: `${scope.domain}/${scope.mailbox}/${folder}/` })).objects.map((object) => object.key)
 
   await deliver('one')
   await deliver('two')
@@ -42,7 +59,7 @@ test('gateway API flow', async () => {
   expect((await worker.fetch(new Request('https://x/rpc', { method: 'POST', headers: basic('short'), body: '{"op":"folders"}' }))).status).toBe(401)
   const spaced = await worker.fetch(new Request('https://x/rpc', { method: 'POST', headers: basic(generated.password.toUpperCase().replaceAll('-', ' ')), body: '{"op":"folders"}' }))
   expect(spaced.status).toBe(200)
-  expect(spaced.headers.get('x-zele-worker')).toBe('6')
+  expect(spaced.headers.get('x-zele-worker')).toBe('7')
 
   // Mail that exists when IMAP is turned on counts as read.
   const first = await rpc({ op: 'folders' })
@@ -66,20 +83,23 @@ test('gateway API flow', async () => {
   const afterFlags = await rpc({ op: 'snapshot', folder: 'inbox', since: delta.data.folder.highestModseq })
   expect(afterFlags.data.changed.map((entry: any) => [entry.uid, entry.flags])).toEqual([[3, ['\\Flagged', '\\Seen']]])
 
-  // Body: the stored bytes, and never a key of another mailbox.
+  // Bodies: several messages in one call, in request order, whole or only the head; a missing uid is marked.
   const three = afterFlags.data.changed[0]
-  const body = await call('/body?key=' + encodeURIComponent(three.key))
-  expect(body.headers.get('content-length')).toBe(String(three.size))
-  expect(await body.text()).toContain('Subject: three')
-  expect((await call('/body?key=' + encodeURIComponent(three.key.replace('/hello/', '/other/')))).status).toBe(403)
+  const whole = await bodies({ folder: 'inbox', uids: [3, 99, 1] })
+  expect(whole.map(([uid, text]) => [uid, text?.match(/Subject: \w+/)?.[0] ?? null])).toEqual([[3, 'Subject: three'], [99, null], [1, 'Subject: one']])
+  expect(new TextEncoder().encode(whole[0]![1]!).length).toBe(three.size)
+  expect(await bodies({ folder: 'inbox', uids: [3], head: 10 })).toEqual([[3, 'From: Ada ']])
+  expect((await call('/bodies', { method: 'POST', body: JSON.stringify({ folder: 'inbox', uids: [] }) })).status).toBe(400)
+  expect((await call('/bodies', { method: 'POST', body: JSON.stringify({ folder: 'nope', uids: [1] }) })).status).toBe(404)
+  expect(JSON.stringify(all.data.changed)).not.toContain('example.com/')
 
   // Move keeps the stamp (the CLI message ID) and gives a new UID in the destination.
-  const one = all.data.changed[0]
+  const [keyThree, keyTwo, keyOne] = await keys('inbox')
   const moved = await rpc({ op: 'move', folder: 'inbox', to: 'archive', uids: [1] })
   expect(moved.data.pairs).toEqual([[1, 1]])
-  const archive = await rpc({ op: 'snapshot', folder: 'archive', since: 0 })
-  expect(parseObjectKey(archive.data.changed[0].key)).toMatchObject({ folder: 'archive', stamp: parseObjectKey(one.key)!.stamp })
-  expect(await env.MAIL.head(one.key)).toBe(null)
+  expect((await rpc({ op: 'snapshot', folder: 'archive', since: 0 })).data.changed.map((entry: any) => entry.uid)).toEqual([1])
+  expect((await keys('archive')).map((key) => parseObjectKey(key)!.stamp)).toEqual([parseObjectKey(keyOne!)!.stamp])
+  expect(await env.MAIL.head(keyOne!)).toBe(null)
   const afterMove = await rpc({ op: 'snapshot', folder: 'inbox', since: afterFlags.data.folder.highestModseq })
   expect(afterMove.data.gone).toEqual([1])
 
@@ -90,9 +110,9 @@ test('gateway API flow', async () => {
 
   // Expunge deletes only what is flagged \Deleted, in R2 too.
   await rpc({ op: 'flags', folder: 'inbox', uids: [2], mode: 'add', flags: ['\\Deleted'] })
-  const two = all.data.changed[1]
   expect((await rpc({ op: 'expunge', folder: 'inbox' })).data.gone).toEqual([2])
-  expect(await env.MAIL.head(two.key)).toBe(null)
+  expect(await env.MAIL.head(keyTwo!)).toBe(null)
+  expect((await rpc({ op: 'folders', folder: 'inbox' })).data.folders.map((folder: any) => [folder.name, folder.total])).toEqual([['inbox', 2]])
 
   // Append a draft.
   const draft = await call('/append/drafts?flags=' + encodeURIComponent('\\Draft,\\Seen'), { method: 'PUT', body: rawMessage({ subject: 'draft', id: 'draft' }) })
@@ -109,10 +129,15 @@ test('gateway API flow', async () => {
   const sent = await call(`/submit?from=${address}&to=a@example.org&to=b@example.org`, { method: 'POST', body: outgoing })
   expect({ status: sent.status, data: await sent.json() }).toMatchObject({ status: 200, data: { accepted: ['a@example.org', 'b@example.org'], rejected: [] } })
   expect((await call(`/submit?from=${address}&to=a@example.org`, { method: 'POST', body: outgoing })).status).toBe(409)
+  // The same message to one more recipient (a mail app splits long recipient lists): only the new one is sent.
+  const more = await call(`/submit?from=${address}&to=a@example.org&to=c@example.org`, { method: 'POST', body: outgoing })
+  expect({ status: more.status, data: await more.json() }).toMatchObject({ status: 200, data: { accepted: ['a@example.org', 'c@example.org'], rejected: [] } })
+  expect((await call(`/submit?from=${address}&to=c@example.org`, { method: 'POST', body: outgoing })).status).toBe(409)
+  expect((await call(`/submit?from=${address}&to=a@example.org`, { method: 'POST', body: outgoing.replace('Subject: out', 'Subject: out\rFrom: x@example.org') })).status).toBe(400)
 
   // A change behind the index (the CLI deleting through R2) is found by the next full sync.
   const stub = env.MAILBOX.get(env.MAILBOX.idFromName(`${scope.domain}/${scope.mailbox}`))
-  await env.MAIL.delete(three.key)
+  await env.MAIL.delete(keyThree!)
   await runInDurableObject(stub, (_instance, state) => {
     state.storage.sql.exec('UPDATE Folder SET syncedAt = 1')
   })
