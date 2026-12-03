@@ -1,0 +1,25 @@
+{
+  "name": "zele-domain-worker",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Source of the zele-domain-mail Worker. zele deploys the bundle to the user's Cloudflare account.",
+  "scripts": {
+    "dev": "wrangler dev --port 8799",
+    "build": "bun scripts/build.ts",
+    "typecheck": "tsc",
+    "test": "vitest run",
+    "types": "wrangler types",
+    "seed": "bun scripts/seed-local.ts"
+  },
+  "dependencies": {
+    "errore": "^0.11.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.22.0",
+    "@types/bun": "latest",
+    "typescript": "5.9.3",
+    "vitest": "^4.1.0",
+    "wrangler": "^4.148.0"
+  }
+}

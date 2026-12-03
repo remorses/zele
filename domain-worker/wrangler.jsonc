@@ -1,0 +1,16 @@
+{
+  // Local development and tests only. The real Worker is uploaded by the zele CLI
+  // (ensureWorker in zele/src/cloudflare-api.ts) with the same bindings and names.
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "zele-domain-mail",
+  "main": "./src/worker.ts",
+  "workers_dev": false,
+  // The installed workerd supports dates up to 2026-08-22. The deployed Worker uses WORKER_COMPATIBILITY_DATE.
+  "compatibility_date": "2026-08-01",
+  "r2_buckets": [{ "binding": "MAIL", "bucket_name": "zele-domain-mail" }],
+  "durable_objects": { "bindings": [{ "name": "MAILBOX", "class_name": "Mailbox" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Mailbox"] }],
+  "send_email": [{ "name": "EMAIL" }],
+  "ratelimits": [{ "name": "RPC_LIMITER", "namespace_id": "7301", "simple": { "limit": 1000, "period": 60 } }],
+  "vars": { "ZELE_WORKER_VERSION": "6" }
+}

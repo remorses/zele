@@ -1,0 +1,122 @@
+// One flow through the real Worker in workerd: auth, index build, new mail, flags, body, move, copy,
+// expunge, append, submit, and a change made behind the index (what the zele CLI does through R2).
+
+import { runInDurableObject } from 'cloudflare:test'
+import { env, exports } from 'cloudflare:workers'
+import { expect, test } from 'vitest'
+import { appPasswordKey, encodeMailbox, generateAppPassword, hashAppSecret, parseObjectKey } from '../../zele/src/mail-keys.ts'
+import { receiveEmail } from './mail.ts'
+
+const address = 'hello@example.com'
+const scope = { domain: 'example.com', mailbox: encodeMailbox(address)! }
+const worker = exports.default
+
+function rawMessage({ subject, id }: { subject: string; id: string }) {
+  return `From: Ada <ada@example.org>\r\nTo: ${address}\r\nSubject: ${subject}\r\nMessage-ID: <${id}@example.org>\r\n\r\nBody of ${subject}\r\n`
+}
+
+async function deliver(subject: string) {
+  const raw = rawMessage({ subject, id: crypto.randomUUID() })
+  await receiveEmail(
+    { from: 'bounce@example.org', to: address, headers: new Headers({ from: 'Ada <ada@example.org>', to: address, subject }), raw: new Response(raw).body!, setReject: () => {} },
+    env,
+  )
+}
+
+test('gateway API flow', async () => {
+  const generated = generateAppPassword()
+  await env.MAIL.put(appPasswordKey({ ...scope, id: generated.id }), JSON.stringify({ v: 1, hash: await hashAppSecret(generated.secret), name: 'test', createdAt: new Date().toISOString() }))
+  const basic = (password: string) => ({ authorization: 'Basic ' + btoa(`${address}:${password}`) })
+  const call = (path: string, init: RequestInit = {}) => worker.fetch(new Request('https://zele-mail.example.com' + path, { ...init, headers: { ...basic(generated.password), ...init.headers } }))
+  const rpc = async (body: Record<string, unknown>) => {
+    const response = await call('/rpc', { method: 'POST', body: JSON.stringify(body) })
+    return { status: response.status, data: (await response.json()) as any }
+  }
+
+  await deliver('one')
+  await deliver('two')
+
+  // Auth: wrong secret, wrong format, and the password with different case and spacing.
+  const wrong = generated.password.slice(0, -1) + (generated.password.endsWith('a') ? 'b' : 'a')
+  expect((await worker.fetch(new Request('https://x/rpc', { method: 'POST', headers: basic(wrong), body: '{"op":"folders"}' }))).status).toBe(401)
+  expect((await worker.fetch(new Request('https://x/rpc', { method: 'POST', headers: basic('short'), body: '{"op":"folders"}' }))).status).toBe(401)
+  const spaced = await worker.fetch(new Request('https://x/rpc', { method: 'POST', headers: basic(generated.password.toUpperCase().replaceAll('-', ' ')), body: '{"op":"folders"}' }))
+  expect(spaced.status).toBe(200)
+  expect(spaced.headers.get('x-zele-worker')).toBe('6')
+
+  // Mail that exists when IMAP is turned on counts as read.
+  const first = await rpc({ op: 'folders' })
+  const inbox = first.data.folders.find((folder: any) => folder.name === 'inbox')
+  expect(first.data.address).toBe(address)
+  expect(first.data.folders.map((folder: any) => folder.name)).toEqual(['inbox', 'sent', 'drafts', 'archive', 'trash'])
+  expect({ total: inbox.total, unseen: inbox.unseen, uidNext: inbox.uidNext }).toEqual({ total: 2, unseen: 0, uidNext: 3 })
+
+  const all = await rpc({ op: 'snapshot', folder: 'inbox', since: 0 })
+  expect(all.data.changed.map((entry: any) => [entry.uid, entry.flags])).toEqual([[1, ['\\Seen']], [2, ['\\Seen']]])
+  expect(all.data.gone).toEqual([])
+
+  // New mail shows up in the next poll as a delta, unread.
+  await deliver('three')
+  const delta = await rpc({ op: 'snapshot', folder: 'inbox', since: all.data.folder.highestModseq })
+  expect(delta.data.changed.map((entry: any) => [entry.uid, entry.flags])).toEqual([[3, []]])
+  expect(delta.data.folder.unseen).toBe(1)
+
+  const flagged = await rpc({ op: 'flags', folder: 'inbox', uids: [3], mode: 'add', flags: ['\\seen', '\\Flagged', '\\Recent'] })
+  expect(flagged.data.folder.unseen).toBe(0)
+  const afterFlags = await rpc({ op: 'snapshot', folder: 'inbox', since: delta.data.folder.highestModseq })
+  expect(afterFlags.data.changed.map((entry: any) => [entry.uid, entry.flags])).toEqual([[3, ['\\Flagged', '\\Seen']]])
+
+  // Body: the stored bytes, and never a key of another mailbox.
+  const three = afterFlags.data.changed[0]
+  const body = await call('/body?key=' + encodeURIComponent(three.key))
+  expect(body.headers.get('content-length')).toBe(String(three.size))
+  expect(await body.text()).toContain('Subject: three')
+  expect((await call('/body?key=' + encodeURIComponent(three.key.replace('/hello/', '/other/')))).status).toBe(403)
+
+  // Move keeps the stamp (the CLI message ID) and gives a new UID in the destination.
+  const one = all.data.changed[0]
+  const moved = await rpc({ op: 'move', folder: 'inbox', to: 'archive', uids: [1] })
+  expect(moved.data.pairs).toEqual([[1, 1]])
+  const archive = await rpc({ op: 'snapshot', folder: 'archive', since: 0 })
+  expect(parseObjectKey(archive.data.changed[0].key)).toMatchObject({ folder: 'archive', stamp: parseObjectKey(one.key)!.stamp })
+  expect(await env.MAIL.head(one.key)).toBe(null)
+  const afterMove = await rpc({ op: 'snapshot', folder: 'inbox', since: afterFlags.data.folder.highestModseq })
+  expect(afterMove.data.gone).toEqual([1])
+
+  // Copy into the same folder: a second message with its own stamp and UID.
+  const copied = await rpc({ op: 'move', folder: 'inbox', to: 'inbox', uids: [2], copy: true })
+  expect(copied.data.pairs).toEqual([[2, 4]])
+  expect((await rpc({ op: 'move', folder: 'inbox', to: 'inbox', uids: [2] })).status).toBe(400)
+
+  // Expunge deletes only what is flagged \Deleted, in R2 too.
+  await rpc({ op: 'flags', folder: 'inbox', uids: [2], mode: 'add', flags: ['\\Deleted'] })
+  const two = all.data.changed[1]
+  expect((await rpc({ op: 'expunge', folder: 'inbox' })).data.gone).toEqual([2])
+  expect(await env.MAIL.head(two.key)).toBe(null)
+
+  // Append a draft.
+  const draft = await call('/append/drafts?flags=' + encodeURIComponent('\\Draft,\\Seen'), { method: 'PUT', body: rawMessage({ subject: 'draft', id: 'draft' }) })
+  expect(await draft.json()).toMatchObject({ uid: 1 })
+  const drafts = await rpc({ op: 'snapshot', folder: 'drafts', since: 0 })
+  expect(drafts.data.changed.map((entry: any) => entry.flags)).toEqual([['\\Draft', '\\Seen']])
+  expect((await call('/append/nope', { method: 'PUT', body: 'x' })).status).toBe(404)
+
+  // Submit: only as the mailbox address, and one Message-ID is sent once.
+  const outgoing = `From: ${address}\r\nTo: a@example.org\r\nSubject: out\r\nMessage-ID: <out-1@example.com>\r\nUser-Agent: test\r\n\r\nhi\r\n`
+  expect((await call('/submit?from=other@example.com&to=a@example.org', { method: 'POST', body: outgoing })).status).toBe(403)
+  const spoofed = outgoing.replace(`From: ${address}`, `From: "${address}" <boss@example.com>`)
+  expect((await call(`/submit?from=${address}&to=a@example.org`, { method: 'POST', body: spoofed })).status).toBe(403)
+  const sent = await call(`/submit?from=${address}&to=a@example.org&to=b@example.org`, { method: 'POST', body: outgoing })
+  expect({ status: sent.status, data: await sent.json() }).toMatchObject({ status: 200, data: { accepted: ['a@example.org', 'b@example.org'], rejected: [] } })
+  expect((await call(`/submit?from=${address}&to=a@example.org`, { method: 'POST', body: outgoing })).status).toBe(409)
+
+  // A change behind the index (the CLI deleting through R2) is found by the next full sync.
+  const stub = env.MAILBOX.get(env.MAILBOX.idFromName(`${scope.domain}/${scope.mailbox}`))
+  await env.MAIL.delete(three.key)
+  await runInDurableObject(stub, (_instance, state) => {
+    state.storage.sql.exec('UPDATE Folder SET syncedAt = 1')
+  })
+  const synced = await rpc({ op: 'snapshot', folder: 'inbox', since: 0 })
+  expect(synced.data.folder.total).toBe(1)
+  expect(synced.data.changed.map((entry: any) => entry.uid)).toEqual([4])
+})
