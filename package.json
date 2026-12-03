@@ -4,7 +4,9 @@
   "type": "module",
   "workspaces": [
     "zele",
-    "website"
+    "website",
+    "domain-worker",
+    "gateway"
   ],
   "scripts": {
     "build": "bun run --filter zele build",
