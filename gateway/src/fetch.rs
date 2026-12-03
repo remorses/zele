@@ -3,7 +3,7 @@
 //! Adapted from third-party code (MIT, Copyright (c) 2026 Anomaly Innovations, Inc., see NOTICE),
 //! ported to mail-parser 1.0 and to entries that come from the Worker.
 
-use crate::worker::Entry;
+use crate::mailbox::Meta;
 use imap_codec::imap_types::fetch::{MessageDataItemName as Item, Part, Section};
 use mail_parser::{Address, AddressList, Headers, MessageParser, MessagePart, PartFlags};
 use std::{borrow::Cow, fmt::Write as _};
@@ -372,8 +372,16 @@ pub enum RenderError {
 /// repeated or overlapping sections can make one response hold in memory.
 const MAX_RESPONSE: usize = crate::worker::MAX_MESSAGE_BYTES as usize + (1 << 20);
 
-/// Appends one message's FETCH response. `raw` holds as much of the message as `need(items)` asked for.
-pub fn render(out: &mut Vec<u8>, seq: usize, e: &Entry, raw: &[u8], items: &[Item<'_>]) -> Result<(), RenderError> {
+/// Appends one message's FETCH response. `raw` holds as much of the message as `need(items)` asked for; `flags` is
+/// the message's flag list as IMAP writes it.
+pub fn render(
+    out: &mut Vec<u8>,
+    seq: usize,
+    e: &Meta,
+    flags: &str,
+    raw: &[u8],
+    items: &[Item<'_>],
+) -> Result<(), RenderError> {
     let mut parsed = None;
     let start = out.len();
     let _ = write!(Buf(out), "* {seq} FETCH (");
@@ -382,10 +390,10 @@ pub fn render(out: &mut Vec<u8>, seq: usize, e: &Entry, raw: &[u8], items: &[Ite
             out.push(b' ')
         }
         let text = match item {
-            Item::Flags => format!("FLAGS ({})", e.flags.join(" ")),
+            Item::Flags => format!("FLAGS ({flags})"),
             Item::Uid => format!("UID {}", e.uid),
             Item::Rfc822Size => format!("RFC822.SIZE {}", e.size),
-            Item::InternalDate => format!("INTERNALDATE \"{}\"", e.date.format("%d-%b-%Y %H:%M:%S %z")),
+            Item::InternalDate => format!("INTERNALDATE \"{}\"", e.date().format("%d-%b-%Y %H:%M:%S %z")),
             Item::Envelope => {
                 let headers = MessageParser::new().parse_headers(raw);
                 format!("ENVELOPE {}", envelope(headers.as_ref().map(|m| m.headers())))
@@ -480,13 +488,14 @@ mod tests {
 
     const MAIL: &[u8] = b"Date: Fri, 2 Jan 2026 03:04:05 +0000\r\nFrom: Ada <ada@example.com>\r\nTo: team: bob@b.test;, carol@c.test\r\nSubject: Report\r\n  continued\r\nMessage-ID: <1@x>\r\nContent-Type: multipart/mixed; boundary=XX\r\n\r\npre\r\n--XX\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello\r\nworld\r\n--XX\r\nContent-Type: message/rfc822\r\n\r\nSubject: inner\r\nFrom: z@z.test\r\n\r\ninner body\r\n--XX--\r\n";
 
-    fn entry() -> Entry {
-        Entry {
+    fn entry() -> Meta {
+        Meta {
             uid: 42,
-            key: "k".into(),
-            size: MAIL.len() as u64,
-            date: chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05+01:00").unwrap(),
-            flags: vec!["\\Seen".into()],
+            size: MAIL.len() as u32,
+            date: chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05+01:00")
+                .unwrap()
+                .timestamp(),
+            flags: Default::default(),
             modseq: 1,
         }
     }
@@ -509,7 +518,7 @@ mod tests {
             imap_codec::imap_types::fetch::MacroOrMessageDataItemNames::MessageDataItemNames(v) => v,
         };
         let mut out = vec![];
-        render(&mut out, 1, &entry(), raw, &items).unwrap();
+        render(&mut out, 1, &entry(), "\\Seen", raw, &items).unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -546,7 +555,7 @@ mod tests {
         assert_eq!(
             fetch("(UID FLAGS RFC822.SIZE INTERNALDATE ENVELOPE)", MAIL),
             format!(
-                "* 1 FETCH (UID 42 FLAGS (\\Seen) RFC822.SIZE {} INTERNALDATE \"02-Jan-2026 03:04:05 +0100\" ENVELOPE (\"Fri, 2 Jan 2026 03:04:05 +0000\" \"Report  continued\" ((\"Ada\" NIL \"ada\" \"example.com\")) ((\"Ada\" NIL \"ada\" \"example.com\")) ((\"Ada\" NIL \"ada\" \"example.com\")) ((NIL NIL \"team\" NIL)(NIL NIL \"bob\" \"b.test\")(NIL NIL NIL NIL)(NIL NIL \"carol\" \"c.test\")) NIL NIL NIL \"<1@x>\"))\r\n",
+                "* 1 FETCH (UID 42 FLAGS (\\Seen) RFC822.SIZE {} INTERNALDATE \"02-Jan-2026 02:04:05 +0000\" ENVELOPE (\"Fri, 2 Jan 2026 03:04:05 +0000\" \"Report  continued\" ((\"Ada\" NIL \"ada\" \"example.com\")) ((\"Ada\" NIL \"ada\" \"example.com\")) ((\"Ada\" NIL \"ada\" \"example.com\")) ((NIL NIL \"team\" NIL)(NIL NIL \"bob\" \"b.test\")(NIL NIL NIL NIL)(NIL NIL \"carol\" \"c.test\")) NIL NIL NIL \"<1@x>\"))\r\n",
                 MAIL.len()
             )
         );
@@ -683,7 +692,10 @@ mod tests {
             panic!()
         };
         let mut out = vec![];
-        assert_eq!(render(&mut out, 1, &entry(), &big, &items), Err(RenderError::TooLarge));
+        assert_eq!(
+            render(&mut out, 1, &entry(), "\\Seen", &big, &items),
+            Err(RenderError::TooLarge)
+        );
     }
 
     #[test]

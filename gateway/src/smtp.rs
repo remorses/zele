@@ -6,13 +6,15 @@
 //! (MIT, Copyright (c) 2026 Anomaly Innovations, Inc., see NOTICE).
 
 use crate::{
-    conn::{self, Io, Login, PREAUTH_TIMEOUT, ReadError, Shared, Transport},
+    conn::{
+        self, BUDGET_WAIT, BareLineEnds, CHUNK_TIMEOUT, Conn, Io, Login, PREAUTH_TIMEOUT, ReadError, Shared, Transport,
+    },
     worker::{MAX_MESSAGE_BYTES, Submitted, Worker, WorkerError},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mail_parser::MessageParser;
 use smtp_proto::{AUTH_LOGIN, AUTH_PLAIN, MAIL_BODY_7BIT, MAIL_BODY_8BITMIME, Request};
-use std::{io, net::IpAddr, sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncSeekExt, AsyncWriteExt},
     time::Instant,
@@ -28,6 +30,8 @@ const MAX_BAD_COMMANDS: u32 = 20;
 const HEAD: usize = 64 << 10;
 /// Longest Worker message put in a reply.
 const MAX_REPLY_TEXT: usize = 200;
+/// A DATA spool grows its place in the spool budget by this much at a time.
+const SPOOL_STEP_KIB: u32 = 1024;
 
 /// Where the DATA decoder is between chunks (RFC 5321 4.5.2 dot-unstuffing). A message ends only at CRLF.CRLF, or
 /// at .CRLF as its very first line; a bare CR or LF is an ordinary byte.
@@ -103,7 +107,8 @@ fn submit_reply(result: &Result<Option<Submitted>, WorkerError>) -> (String, boo
             None => "250 2.0.0 Accepted".into(),
         },
         Err(WorkerError::Refused { status, message, .. }) => match *status {
-            400 => format!("501 5.5.4 {}", text_or_str(message, "Request refused")),
+            // The gateway checked the sender and recipients, so a 400 is about the message itself.
+            400 => format!("554 5.6.0 {}", text_or_str(message, "Message refused")),
             401 => return ("535 5.7.8 App password no longer valid".into(), true),
             403 => "550 5.7.1 Sender not allowed".into(),
             409 => "250 2.0.0 Already sent, not sent again".into(),
@@ -175,16 +180,21 @@ fn headers_owned(head: &[u8], address: &str) -> bool {
 
 struct Received {
     spool: tokio::fs::File,
+    /// The spool's place in the spool budget, until the submit ends.
+    _held: conn::Reservation,
     head: Vec<u8>,
     size: u64,
     too_large: bool,
+    /// A CR or LF that is not part of CRLF.
+    bare_line_end: bool,
+    /// The spool budget stayed full: the rest of the message was read and dropped.
+    busy: bool,
 }
 
 struct Session {
     io: Io,
     shared: Arc<Shared>,
-    client: IpAddr,
-    id: u64,
+    conn: Conn,
     started: Instant,
     ehlo: bool,
     login: Option<(Worker, String)>,
@@ -198,13 +208,12 @@ enum Flow {
     Close,
 }
 
-pub async fn serve(stream: Box<dyn Transport>, shared: Arc<Shared>, client: IpAddr, id: u64) {
+pub async fn serve(stream: Box<dyn Transport>, shared: Arc<Shared>, conn: Conn) {
     let io = Io::new(stream, shared.shutdown.clone());
     let mut s = Session {
         io,
         shared,
-        client,
-        id,
+        conn,
         started: Instant::now(),
         ehlo: false,
         login: None,
@@ -389,14 +398,14 @@ impl Session {
             _ => return self.reply("504 5.5.4 Use AUTH PLAIN or LOGIN").await,
         };
         if user.is_empty() {
-            self.shared
-                .failed_login(self.client, self.id, "smtp", "", "bad_sasl")
-                .await;
+            self.shared.failed_login(&self.conn, "smtp", "", "bad_sasl").await;
             return self.reply("535 5.7.8 Authentication failed").await;
         }
-        match self.shared.login(self.client, self.id, "smtp", &user, &password).await {
+        match self.shared.login(&self.conn, "smtp", &user, &password).await {
             Login::Ok { worker, address } => {
                 self.login = Some((worker, address));
+                // Logged in: the connection leaves the smaller pool of connections that have not.
+                self.conn.preauth = None;
                 self.reply("235 2.7.0 Authenticated").await
             }
             Login::Refused => self.reply("535 5.7.8 Authentication failed").await,
@@ -420,24 +429,32 @@ impl Session {
         Ok(Some(Zeroizing::new(STANDARD.decode(text).unwrap_or_default())))
     }
 
+    /// Reads DATA to its end into a spool. Past a limit (size, spool budget) it keeps reading to the end of the
+    /// message and drops the rest, so the reply comes at the right place in the stream.
     async fn receive(&mut self) -> Result<Received, ReadError> {
         let mut spool = conn::spool()?;
+        let mut held = self.conn.budgets.spool.empty();
         let mut head = Vec::new();
         let mut size = 0u64;
-        let mut too_large = false;
+        let (mut too_large, mut busy) = (false, false);
+        let mut bare = BareLineEnds::default();
         let mut decoder = Decoder::default();
         loop {
             let mut out = Vec::new();
             let ended = self
                 .io
-                .with_buffered(IDLE_TIMEOUT, |buf| {
+                .with_buffered(CHUNK_TIMEOUT, |buf| {
                     let (used, ended) = decoder.decode(buf, &mut out);
                     (used, ended)
                 })
                 .await?;
             size += out.len() as u64;
+            bare.scan(&out);
             too_large |= size > MAX_MESSAGE_BYTES;
-            if !too_large {
+            if !too_large && !busy && conn::kib(size) > held.kib() {
+                busy = !held.grow(SPOOL_STEP_KIB, BUDGET_WAIT).await;
+            }
+            if !too_large && !busy {
                 let keep = HEAD.saturating_sub(head.len()).min(out.len());
                 head.extend_from_slice(&out[..keep]);
                 spool.write_all(&out).await?;
@@ -446,13 +463,17 @@ impl Session {
                 break;
             }
         }
+        bare.end();
         spool.flush().await?;
         spool.rewind().await?;
         Ok(Received {
             spool,
+            _held: held,
             head,
             size,
             too_large,
+            bare_line_end: bare.found,
+            busy,
         })
     }
 
@@ -473,6 +494,14 @@ impl Session {
         if message.too_large {
             return self.reply("552 5.3.4 Message is larger than 25 MiB").await;
         }
+        if message.bare_line_end {
+            return self
+                .reply("554 5.6.0 Lines must end with CRLF; the message has a bare CR or LF")
+                .await;
+        }
+        if message.busy {
+            return self.reply("452 4.3.1 Server busy, try again later").await;
+        }
         if !headers_owned(&message.head, &from) {
             return self.reply(&format!("550 5.7.1 The From header must be {from}")).await;
         }
@@ -484,18 +513,20 @@ impl Session {
         match &result {
             Err(WorkerError::Refused { status: 409, .. }) => {
                 info!(
-                    session = self.id,
+                    session = self.conn.id,
                     "duplicate submit: the Worker already sent this Message-ID, answered 250"
                 )
             }
             Ok(Some(s)) => info!(
-                session = self.id,
+                session = self.conn.id,
                 accepted = s.accepted.len(),
                 rejected = s.rejected.len(),
                 "submitted"
             ),
-            Ok(None) => info!(session = self.id, "submitted, reply unreadable"),
-            Err(e) => warn!(session = self.id, recipients = to.len(), error = %e, reply = &reply[..3], "submit failed"),
+            Ok(None) => info!(session = self.conn.id, "submitted, reply unreadable"),
+            Err(e) => {
+                warn!(session = self.conn.id, recipients = to.len(), error = %e, reply = &reply[..3], "submit failed")
+            }
         }
         if close {
             self.io.close_with(&format!("{reply}\r\n")).await;
@@ -599,7 +630,10 @@ mod tests {
             reply(ok(&[], Some("Not sent to: x@y.z"))),
             "550 5.1.1 Not sent to: x@y.z"
         );
-        assert_eq!(reply(refused(400, "bad_request", "bad to")), "501 5.5.4 bad to");
+        assert_eq!(
+            reply(refused(400, "bad_request", "bad header line")),
+            "554 5.6.0 bad header line"
+        );
         assert_eq!(
             submit_reply(&refused(401, "unauthorized", "")),
             ("535 5.7.8 App password no longer valid".into(), true)

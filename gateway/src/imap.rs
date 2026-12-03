@@ -5,14 +5,19 @@
 //! APPEND literal detection, LIST wildcard matching and the order of untagged updates.
 
 use crate::{
-    conn::{self, Io, Login, PREAUTH_TIMEOUT, ReadError, Shared, Transport},
+    conn::{
+        self, BUDGET_WAIT, CHUNK_TIMEOUT, Conn, Io, Login, PREAUTH_TIMEOUT, ReadError, Reservation, Shared, Transport,
+        kib,
+    },
     fetch::{self, Need, quoted},
-    mailbox::{Selected, compact},
-    search,
-    worker::{FlagMode, FolderName, MAX_MESSAGE_BYTES, Worker, WorkerError},
+    mailbox::{Keywords, MSG_BYTES, Selected, compact},
+    search::{self, Place},
+    worker::{
+        BODIES_BATCH, FlagMode, FolderName, MAX_FETCH_BYTES, MAX_FOLDER_MESSAGES, MAX_HEAD, MAX_MESSAGE_BYTES,
+        SESSION_TRANSFER, Worker, WorkerError,
+    },
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use futures_util::{StreamExt, stream::FuturesOrdered};
 use imap_codec::{
     CommandCodec,
     decode::Decoder,
@@ -29,12 +34,9 @@ use imap_codec::{
         status::StatusDataItemName as Status,
     },
 };
-use std::{
-    collections::VecDeque, fmt::Write as _, future::Future, io, net::IpAddr, pin::Pin, sync::Arc, time::Duration,
-};
+use std::{fmt::Write as _, future::Future, io, ops::Range, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncSeekExt, AsyncWriteExt},
-    sync::{OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
 use tracing::warn;
@@ -47,20 +49,17 @@ const MAX_COMMAND: usize = 64 << 10;
 const PREAUTH_MAX_COMMAND: usize = 8 << 10;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_BAD_COMMANDS: u32 = 50;
-/// Messages read from the Worker at once by one FETCH or SEARCH.
-const LOAD_CONCURRENCY: usize = 8;
-/// What a header-only FETCH or SEARCH reads of a message at most.
-const HEAD_LIMIT: usize = 256 << 10;
 /// What one SEARCH may read from the Worker in all.
 const SEARCH_MAX_BYTES: usize = 256 << 20;
+const BUSY: &str = "NO [UNAVAILABLE] Server busy, try again later";
 
-pub async fn serve(stream: Box<dyn Transport>, shared: Arc<Shared>, client: IpAddr, id: u64) {
+pub async fn serve(stream: Box<dyn Transport>, shared: Arc<Shared>, conn: Conn) {
     let io = Io::new(stream, shared.shutdown.clone());
     let mut s = Session {
         io,
+        folder_held: conn.budgets.folders.empty(),
         shared,
-        client,
-        id,
+        conn,
         worker: None,
         selected: None,
         started: Instant::now(),
@@ -83,7 +82,12 @@ pub async fn serve(stream: Box<dyn Transport>, shared: Arc<Shared>, client: IpAd
         };
         let flow = match input {
             Input::Command(bytes) => s.command(&bytes).await,
-            Input::Append { prefix, spool, len } => s.append(&prefix, spool, len).await,
+            Input::Append {
+                prefix,
+                spool,
+                len,
+                held,
+            } => s.append(&prefix, spool, len, held).await,
             Input::Answered => Ok(Flow::Continue),
         };
         match flow {
@@ -100,6 +104,8 @@ enum Input {
         prefix: Vec<u8>,
         spool: tokio::fs::File,
         len: u64,
+        /// The spool's place in the spool budget, until the upload ends.
+        held: Reservation,
     },
     /// The command was already answered while reading it (a refused literal).
     Answered,
@@ -134,6 +140,9 @@ type Done = Result<String, Fail>;
 
 /// The tagged answer to a Worker error (docs/imap-gateway.md, Errors), and whether the session must end.
 fn worker_reply(e: &WorkerError) -> (String, bool) {
+    if *e == WorkerError::Busy {
+        return (BUSY.into(), false);
+    }
     match e.status() {
         Some(400) => ("BAD Request refused by the mail server".into(), false),
         Some(401) => ("NO [AUTHENTICATIONFAILED] App password no longer valid".into(), true),
@@ -145,6 +154,49 @@ fn worker_reply(e: &WorkerError) -> (String, bool) {
             false,
         ),
     }
+}
+
+/// Runs a Worker call unless the client hangs up first. Then the call is dropped at once, with everything it holds:
+/// its budget, its connection, its wait.
+async fn watched<T>(io: &mut Io, call: impl Future<Output = Result<T, WorkerError>>) -> Result<T, Fail> {
+    tokio::select! {
+        r = call => r.map_err(Fail::from),
+        () = io.closed() => Err(Fail::Io(io::Error::new(io::ErrorKind::ConnectionAborted, "client closed"))),
+    }
+}
+
+/// The most bytes a message's frame may have when a FETCH or SEARCH needs `need` of it.
+fn frame_max(size: u32, need: Need) -> u32 {
+    match need {
+        Need::Header => size.min(MAX_HEAD),
+        _ => size.min(MAX_FETCH_BYTES),
+    }
+}
+
+/// Splits frame sizes, in order, into /bodies calls: at most BODIES_BATCH messages and SESSION_TRANSFER bytes each.
+/// A message larger than that alone (it can't be: MAX_FETCH_BYTES is smaller) still gets a call of its own.
+fn batches(maxes: &[u32]) -> Vec<Range<usize>> {
+    let mut out = vec![];
+    let mut start = 0;
+    let mut bytes = 0u64;
+    for (i, &max) in maxes.iter().enumerate() {
+        let full = i - start == BODIES_BATCH || bytes + u64::from(max) > SESSION_TRANSFER;
+        if i > start && full {
+            out.push(start..i);
+            start = i;
+            bytes = 0;
+        }
+        bytes += u64::from(max);
+    }
+    if start < maxes.len() {
+        out.push(start..maxes.len());
+    }
+    out
+}
+
+/// The header block of a message read with `head`: up to its blank line, or all of it.
+fn header_block(raw: &[u8]) -> &[u8] {
+    memchr::memmem::find(raw, b"\r\n\r\n").map_or(raw, |p| &raw[..p + 4])
 }
 
 /// A literal at the end of a command line: `{n}` (synchronizing) or `{n+}` (LITERAL+).
@@ -277,10 +329,11 @@ fn wildcard(pat: &[u8], name: &[u8]) -> bool {
 struct Session {
     io: Io,
     shared: Arc<Shared>,
-    client: IpAddr,
-    id: u64,
+    conn: Conn,
     worker: Option<Worker>,
     selected: Option<Selected>,
+    /// The selected folder's message list in the folders budget.
+    folder_held: Reservation,
     started: Instant,
     bad: u32,
 }
@@ -292,6 +345,11 @@ impl Session {
         } else {
             PREAUTH_TIMEOUT.saturating_sub(self.started.elapsed())
         }
+    }
+
+    /// The wait for the next bytes of a literal: short, and never past the login deadline.
+    fn chunk_timeout(&self) -> Duration {
+        self.read_timeout().min(CHUNK_TIMEOUT)
     }
 
     async fn read_input(&mut self) -> Result<Input, ReadError> {
@@ -338,7 +396,7 @@ impl Session {
             }
             let mut left = len;
             while left > 0 {
-                let chunk = self.io.chunk(left, IDLE_TIMEOUT).await?;
+                let chunk = self.io.chunk(left, self.chunk_timeout()).await?;
                 left -= chunk.len();
                 buf.extend(chunk);
             }
@@ -346,6 +404,18 @@ impl Session {
     }
 
     async fn read_append(&mut self, prefix: Vec<u8>, tag: &str, lit: Literal) -> Result<Input, ReadError> {
+        let Some(held) = self.conn.budgets.spool.reserve(kib(lit.len), BUDGET_WAIT).await else {
+            // Busy: a synchronizing literal is never sent; a LITERAL+ one is read and dropped.
+            if !lit.sync {
+                let mut left = lit.len as usize;
+                while left > 0 {
+                    left -= self.io.chunk(left, CHUNK_TIMEOUT).await?.len();
+                }
+                self.io.line(MAX_COMMAND, CHUNK_TIMEOUT).await?;
+            }
+            self.io.send(format!("{tag} {BUSY}\r\n").as_bytes()).await?;
+            return Ok(Input::Answered);
+        };
         if lit.sync {
             self.io.send(b"+ Ready for literal data\r\n").await?;
             self.io.flush().await?;
@@ -353,11 +423,11 @@ impl Session {
         let mut spool = conn::spool()?;
         let mut left = lit.len as usize;
         while left > 0 {
-            let chunk = self.io.chunk(left, IDLE_TIMEOUT).await?;
+            let chunk = self.io.chunk(left, CHUNK_TIMEOUT).await?;
             left -= chunk.len();
             spool.write_all(&chunk).await?;
         }
-        if self.io.line(MAX_COMMAND, IDLE_TIMEOUT).await? != b"\r\n" {
+        if self.io.line(MAX_COMMAND, CHUNK_TIMEOUT).await? != b"\r\n" {
             self.io
                 .send(format!("{tag} BAD One message per APPEND\r\n").as_bytes())
                 .await?;
@@ -369,6 +439,7 @@ impl Session {
             prefix,
             spool,
             len: lit.len,
+            held,
         })
     }
 
@@ -392,7 +463,7 @@ impl Session {
                 format!("{tag} BAD {text}\r\n")
             }
             Err(Fail::Worker(e)) => {
-                warn!(session = self.id, error = %e, "worker call failed");
+                warn!(session = self.conn.id, error = %e, "worker call failed");
                 let (line, close) = worker_reply(&e);
                 if close {
                     self.io.send(format!("{tag} {line}\r\n").as_bytes()).await?;
@@ -548,9 +619,11 @@ impl Session {
     }
 
     async fn login(&mut self, user: &[u8], password: &[u8]) -> Done {
-        match self.shared.login(self.client, self.id, "imap", user, password).await {
+        match self.shared.login(&self.conn, "imap", user, password).await {
             Login::Ok { worker, .. } => {
                 self.worker = Some(worker);
+                // Logged in: the connection leaves the smaller pool of connections that have not.
+                self.conn.preauth = None;
                 Ok(format!("[CAPABILITY {CAPABILITIES}] Logged in"))
             }
             Login::Refused => Err(Fail::No("[AUTHENTICATIONFAILED] Authentication failed".into())),
@@ -566,9 +639,7 @@ impl Session {
         match parts[..] {
             [authz, user, password] if authz.is_empty() || authz == user => self.login(user, password).await,
             _ => {
-                self.shared
-                    .failed_login(self.client, self.id, "imap", "", "bad_sasl")
-                    .await;
+                self.shared.failed_login(&self.conn, "imap", "", "bad_sasl").await;
                 Err(Fail::No("[AUTHENTICATIONFAILED] Authentication failed".into()))
             }
         }
@@ -592,8 +663,15 @@ impl Session {
 
     /// NOOP and CHECK: what changed in the selected folder since the last look.
     async fn poll(&mut self) -> Result<(), Fail> {
-        if let (Some(worker), Some(sel)) = (&self.worker, &mut self.selected) {
-            refresh(worker, sel).await?;
+        let Session {
+            io,
+            worker,
+            selected,
+            folder_held,
+            ..
+        } = self;
+        if let (Some(worker), Some(sel)) = (worker.as_ref(), selected.as_mut()) {
+            refresh(io, worker, sel, folder_held).await?;
         }
         Ok(())
     }
@@ -601,7 +679,7 @@ impl Session {
     async fn status(&mut self, name: &[u8], items: &[Status]) -> Done {
         let worker = self.worker.as_ref().ok_or_else(|| Fail::Bad("Log in first".into()))?;
         let folder = FolderName::from_imap(name).ok_or_else(|| Fail::No("[NONEXISTENT] No such folder".into()))?;
-        let folders = worker.folders().await?;
+        let folders = worker.folders(Some(folder)).await?;
         let f = folders
             .folders
             .iter()
@@ -625,10 +703,22 @@ impl Session {
 
     async fn select(&mut self, name: &[u8], read_only: bool) -> Done {
         self.selected = None;
-        let worker = self.worker.as_ref().ok_or_else(|| Fail::Bad("Log in first".into()))?;
+        // The old folder's share goes back before the new one is read.
+        self.folder_held = self.conn.budgets.folders.empty();
+        let Session {
+            io,
+            worker,
+            folder_held,
+            ..
+        } = self;
+        let worker = worker.as_ref().ok_or_else(|| Fail::Bad("Log in first".into()))?;
         let folder = FolderName::from_imap(name).ok_or_else(|| Fail::No("[NONEXISTENT] No such folder".into()))?;
-        let snap = worker.snapshot(folder, 0).await?;
-        let sel = Selected::open(folder, read_only, snap);
+        let mut keywords = Keywords::default();
+        let (snap, _transient) = watched(io, worker.snapshot(folder, 0, &mut keywords)).await?;
+        if !folder_held.try_grow_to(kib((snap.changed.len() * MSG_BYTES) as u64)) {
+            return Err(WorkerError::Busy.into());
+        }
+        let sel = Selected::open(folder, read_only, snap, keywords);
         self.io.send(sel.select_lines().as_bytes()).await?;
         self.selected = Some(sel);
         Ok(if read_only {
@@ -644,7 +734,7 @@ impl Session {
             io,
             worker,
             selected,
-            shared,
+            folder_held,
             ..
         } = self;
         let (Some(worker), Some(sel)) = (worker.as_ref(), selected.as_mut()) else {
@@ -667,15 +757,14 @@ impl Session {
         if fetch::sets_seen(&items) && !sel.read_only {
             let unseen: Vec<u32> = targets
                 .iter()
-                .map(|&i| &sel.msgs[i])
-                .filter(|m| !m.gone && !m.entry.has("\\Seen"))
-                .map(|m| m.entry.uid)
+                .filter(|&&i| !sel.msgs[i].gone && !sel.has(i, "\\Seen"))
+                .map(|&i| sel.msgs[i].meta.uid)
                 .collect();
             if !unseen.is_empty() {
                 worker
                     .set_flags(sel.folder, &unseen, FlagMode::Add, &["\\Seen".into()])
                     .await?;
-                refresh_after_write(worker, sel).await?;
+                refresh_after_write(io, worker, sel, folder_held).await?;
                 if !items.contains(&Item::Flags) {
                     items.push(Item::Flags);
                 }
@@ -683,27 +772,46 @@ impl Session {
         }
         let need = fetch::need(&items);
         let shows_flags = items.contains(&Item::Flags);
-        let queue = targets
-            .iter()
-            .map(|&i| (i, sel.msgs[i].entry.key.clone(), sel.msgs[i].entry.size))
-            .collect();
-        let mut loader = Loader::new(worker, &shared.bodies, need, queue);
-        while let Some((i, loaded)) = loader.next().await {
-            let loaded = match loaded {
-                Ok(l) => l,
-                // Expunged meanwhile: answered by the next update instead.
-                Err(e) if e.status() == Some(404) => continue,
-                Err(e) => return Err(e.into()),
-            };
+        let render = |sel: &mut Selected, i: usize, raw: &[u8]| {
             let mut out = Vec::new();
-            fetch::render(&mut out, i + 1, &sel.msgs[i].entry, &loaded.bytes, &items).map_err(|e| match e {
+            fetch::render(&mut out, i + 1, &sel.msgs[i].meta, &sel.flags(i), raw, &items).map_err(|e| match e {
                 fetch::RenderError::Unsupported => Fail::Bad("Unsupported FETCH item".into()),
                 fetch::RenderError::TooLarge => Fail::No("[LIMIT] FETCH asks for too much of one message".into()),
             })?;
             if shows_flags {
                 sel.shown(i);
             }
-            io.send(&out).await?;
+            Ok::<_, Fail>(out)
+        };
+        if need == Need::Meta {
+            for i in targets {
+                let out = render(sel, i, b"")?;
+                io.send(&out).await?;
+            }
+            return Ok("FETCH completed".into());
+        }
+        let maxes: Vec<u32> = targets
+            .iter()
+            .map(|&i| frame_max(sel.msgs[i].meta.size, need))
+            .collect();
+        let head = (need == Need::Header).then_some(MAX_HEAD);
+        for range in batches(&maxes) {
+            let wanted: Vec<(u32, u32)> = range
+                .clone()
+                .map(|j| (sel.msgs[targets[j]].meta.uid, maxes[j]))
+                .collect();
+            let bodies = watched(io, worker.bodies(sel.folder, &wanted, head)).await?;
+            for (j, (_, bytes)) in range.zip(&bodies.frames) {
+                // None: expunged meanwhile, answered by the next update instead.
+                let Some(bytes) = bytes else { continue };
+                let raw = if need == Need::Header {
+                    header_block(bytes)
+                } else {
+                    bytes
+                };
+                let out = render(sel, targets[j], raw)?;
+                io.send(&out).await?;
+            }
         }
         Ok("FETCH completed".into())
     }
@@ -717,7 +825,11 @@ impl Session {
         uid: bool,
     ) -> Done {
         let Session {
-            io, worker, selected, ..
+            io,
+            worker,
+            selected,
+            folder_held,
+            ..
         } = self;
         let (Some(worker), Some(sel)) = (worker.as_ref(), selected.as_mut()) else {
             return Err(Fail::Bad("No folder selected".into()));
@@ -730,7 +842,7 @@ impl Session {
             .into_iter()
             .filter(|&i| !sel.msgs[i].gone)
             .collect();
-        let uids: Vec<u32> = targets.iter().map(|&i| sel.msgs[i].entry.uid).collect();
+        let uids: Vec<u32> = targets.iter().map(|&i| sel.msgs[i].meta.uid).collect();
         let mode = match kind {
             StoreType::Add => FlagMode::Add,
             StoreType::Remove => FlagMode::Remove,
@@ -738,7 +850,7 @@ impl Session {
         };
         if !uids.is_empty() {
             worker.set_flags(sel.folder, &uids, mode, &flag_strings(flags)).await?;
-            refresh_after_write(worker, sel).await?;
+            refresh_after_write(io, worker, sel, folder_held).await?;
         }
         let mut out = String::new();
         for i in targets {
@@ -746,16 +858,11 @@ impl Session {
             let m = &sel.msgs[i];
             if response == StoreResponse::Answer && !m.gone {
                 let uid_item = if uid {
-                    format!(" UID {}", m.entry.uid)
+                    format!(" UID {}", m.meta.uid)
                 } else {
                     String::new()
                 };
-                let _ = write!(
-                    out,
-                    "* {} FETCH (FLAGS ({}){uid_item})\r\n",
-                    i + 1,
-                    m.entry.flags.join(" ")
-                );
+                let _ = write!(out, "* {} FETCH (FLAGS ({}){uid_item})\r\n", i + 1, sel.flags(i));
             }
         }
         io.send(out.as_bytes()).await?;
@@ -764,11 +871,7 @@ impl Session {
 
     async fn search(&mut self, criteria: &[SearchKey<'_>], uid: bool) -> Done {
         let Session {
-            io,
-            worker,
-            selected,
-            shared,
-            ..
+            io, worker, selected, ..
         } = self;
         let (Some(worker), Some(sel)) = (worker.as_ref(), selected.as_ref()) else {
             return Err(Fail::Bad("No folder selected".into()));
@@ -777,35 +880,46 @@ impl Session {
             return Err(Fail::Bad("Search term too long".into()));
         }
         let (last, uid_max) = (sel.msgs.len() as u32, sel.uid_max());
+        let place = |i: usize| Place {
+            seq: i as u32 + 1,
+            last,
+            uid_max,
+        };
         let need = criteria.iter().map(search::need).max().unwrap_or(Need::Meta);
+        let matches = |keys: &[SearchKey<'_>], i: usize, raw: &[u8]| {
+            search::matches_all(keys, &sel.msgs[i].meta, &sel.keywords, raw, place(i))
+        };
         // Keys answered from the message list alone narrow the messages to read.
         let cheap: Vec<&SearchKey<'_>> = criteria.iter().filter(|k| search::need(k) == Need::Meta).collect();
-        let queue = (0..sel.msgs.len())
-            .filter(|&i| {
-                let m = &sel.msgs[i];
-                !m.gone
-                    && cheap.iter().all(|k| {
-                        search::matches_all(std::slice::from_ref(*k), &m.entry, b"", i as u32 + 1, last, uid_max)
-                    })
-            })
-            .map(|i| (i, sel.msgs[i].entry.key.clone(), sel.msgs[i].entry.size))
+        let queue: Vec<usize> = (0..sel.msgs.len())
+            .filter(|&i| !sel.msgs[i].gone && cheap.iter().all(|k| matches(std::slice::from_ref(*k), i, b"")))
             .collect();
-        let mut loader = Loader::new(worker, &shared.bodies, need, queue);
-        let mut read = 0usize;
         let mut found = vec![];
-        while let Some((i, loaded)) = loader.next().await {
-            let loaded = match loaded {
-                Ok(l) => l,
-                Err(e) if e.status() == Some(404) => continue,
-                Err(e) => return Err(e.into()),
-            };
-            read += loaded.bytes.len();
-            if read > SEARCH_MAX_BYTES {
-                return Err(Fail::No("[LIMIT] This search reads too much mail, narrow it".into()));
-            }
-            let m = &sel.msgs[i];
-            if search::matches_all(criteria, &m.entry, &loaded.bytes, i as u32 + 1, last, uid_max) {
-                found.push(if uid { m.entry.uid } else { i as u32 + 1 });
+        let hit = |i: usize| if uid { sel.msgs[i].meta.uid } else { i as u32 + 1 };
+        if need == Need::Meta {
+            found.extend(queue.iter().map(|&i| hit(i)));
+        } else {
+            let maxes: Vec<u32> = queue.iter().map(|&i| frame_max(sel.msgs[i].meta.size, need)).collect();
+            let head = (need == Need::Header).then_some(MAX_HEAD);
+            let mut read = 0usize;
+            for range in batches(&maxes) {
+                let wanted: Vec<(u32, u32)> = range.clone().map(|j| (sel.msgs[queue[j]].meta.uid, maxes[j])).collect();
+                let bodies = watched(io, worker.bodies(sel.folder, &wanted, head)).await?;
+                for (j, (_, bytes)) in range.zip(&bodies.frames) {
+                    let Some(bytes) = bytes else { continue };
+                    read += bytes.len();
+                    if read > SEARCH_MAX_BYTES {
+                        return Err(Fail::No("[LIMIT] This search reads too much mail, narrow it".into()));
+                    }
+                    let raw = if need == Need::Header {
+                        header_block(bytes)
+                    } else {
+                        bytes
+                    };
+                    if matches(criteria, queue[j], raw) {
+                        found.push(hit(queue[j]));
+                    }
+                }
             }
         }
         let mut line = String::from("* SEARCH");
@@ -820,7 +934,11 @@ impl Session {
     /// COPY and MOVE (RFC 6851), with COPYUID (RFC 4315).
     async fn transfer(&mut self, set: &SequenceSet, to: &[u8], uid: bool, copy: bool) -> Done {
         let Session {
-            io, worker, selected, ..
+            io,
+            worker,
+            selected,
+            folder_held,
+            ..
         } = self;
         let (Some(worker), Some(sel)) = (worker.as_ref(), selected.as_mut()) else {
             return Err(Fail::Bad("No folder selected".into()));
@@ -836,7 +954,7 @@ impl Session {
             .targets(set, uid)
             .into_iter()
             .filter(|&i| !sel.msgs[i].gone)
-            .map(|i| sel.msgs[i].entry.uid)
+            .map(|i| sel.msgs[i].meta.uid)
             .collect();
         if uids.is_empty() {
             return Ok(if copy { "Nothing to copy" } else { "Nothing to move" }.into());
@@ -860,7 +978,7 @@ impl Session {
             }
         }
         if !copy || to == sel.folder {
-            refresh_after_write(worker, sel).await?;
+            refresh_after_write(io, worker, sel, folder_held).await?;
         }
         if let Some(e) = failure {
             return Err(e.into());
@@ -873,7 +991,13 @@ impl Session {
     }
 
     async fn expunge(&mut self, set: Option<&SequenceSet>) -> Done {
-        let Session { worker, selected, .. } = self;
+        let Session {
+            io,
+            worker,
+            selected,
+            folder_held,
+            ..
+        } = self;
         let (Some(worker), Some(sel)) = (worker.as_ref(), selected.as_mut()) else {
             return Err(Fail::Bad("No folder selected".into()));
         };
@@ -886,7 +1010,7 @@ impl Session {
                 let uids: Vec<u32> = sel
                     .targets(set, true)
                     .into_iter()
-                    .map(|i| sel.msgs[i].entry.uid)
+                    .map(|i| sel.msgs[i].meta.uid)
                     .collect();
                 if uids.is_empty() {
                     vec![]
@@ -898,7 +1022,7 @@ impl Session {
         for uid in gone {
             sel.mark_gone(uid);
         }
-        refresh_after_write(worker, sel).await?;
+        refresh_after_write(io, worker, sel, folder_held).await?;
         Ok("EXPUNGE completed".into())
     }
 
@@ -907,13 +1031,14 @@ impl Session {
         let Some(sel) = self.selected.take() else {
             return Err(Fail::Bad("No folder selected".into()));
         };
+        self.folder_held = self.conn.budgets.folders.empty();
         if let (Some(worker), false) = (&self.worker, sel.read_only) {
             worker.expunge(sel.folder, None).await?;
         }
         Ok("CLOSE completed".into())
     }
 
-    async fn append(&mut self, prefix: &[u8], spool: tokio::fs::File, len: u64) -> io::Result<Flow> {
+    async fn append(&mut self, prefix: &[u8], spool: tokio::fs::File, len: u64, held: Reservation) -> io::Result<Flow> {
         let Ok(([], cmd)) = CommandCodec::new().decode(prefix) else {
             return self
                 .finish(&tag_of(prefix), Err(Fail::Bad("Invalid APPEND".into())), true)
@@ -935,6 +1060,7 @@ impl Session {
                 len,
             )
             .await;
+        drop(held);
         self.finish(&tag, result, true).await
     }
 
@@ -946,11 +1072,18 @@ impl Session {
         spool: tokio::fs::File,
         len: u64,
     ) -> Done {
-        let worker = self.worker.as_ref().ok_or_else(|| Fail::Bad("Log in first".into()))?;
+        let Session {
+            io,
+            worker,
+            selected,
+            folder_held,
+            ..
+        } = self;
+        let worker = worker.as_ref().ok_or_else(|| Fail::Bad("Log in first".into()))?;
         let folder = FolderName::from_imap(name).ok_or_else(|| Fail::No("[TRYCREATE] No such folder".into()))?;
         let appended = worker.append(folder, flags, date, spool, len).await?;
-        if let Some(sel) = self.selected.as_mut().filter(|s| s.folder == folder) {
-            refresh_after_write(worker, sel).await?;
+        if let Some(sel) = selected.as_mut().filter(|s| s.folder == folder) {
+            refresh_after_write(io, worker, sel, folder_held).await?;
         }
         Ok(format!(
             "[APPENDUID {} {}] APPEND completed",
@@ -961,8 +1094,13 @@ impl Session {
 
 /// After a change the Worker committed: a failed refresh must not turn the command into NO, or the client
 /// may repeat a non-idempotent change (APPEND, COPY). The next NOOP catches up; only a reset still ends the session.
-async fn refresh_after_write(worker: &Worker, sel: &mut Selected) -> Result<(), Fail> {
-    match refresh(worker, sel).await {
+async fn refresh_after_write(
+    io: &mut Io,
+    worker: &Worker,
+    sel: &mut Selected,
+    held: &mut Reservation,
+) -> Result<(), Fail> {
+    match refresh(io, worker, sel, held).await {
         Err(Fail::Worker(e)) => {
             warn!(error = %e, "refresh after a committed change failed");
             Ok(())
@@ -971,114 +1109,136 @@ async fn refresh_after_write(worker: &Worker, sel: &mut Selected) -> Result<(), 
     }
 }
 
-async fn refresh(worker: &Worker, sel: &mut Selected) -> Result<(), Fail> {
-    let snap = worker.snapshot(sel.folder, sel.since).await?;
+/// Reads what changed in the selected folder and applies it, when the folders budget has room for the result.
+/// Nothing is applied otherwise, so the next poll asks again from the same point.
+async fn refresh(io: &mut Io, worker: &Worker, sel: &mut Selected, held: &mut Reservation) -> Result<(), Fail> {
+    let (folder, since) = (sel.folder, sel.since);
+    let (snap, _transient) = watched(io, worker.snapshot(folder, since, &mut sel.keywords)).await?;
+    let most = sel.count() + snap.changed.len();
+    if most > MAX_FOLDER_MESSAGES {
+        return Err(WorkerError::BadResponse("folder too large".into()).into());
+    }
+    if !held.try_grow_to(kib((most * MSG_BYTES) as u64)) {
+        return Err(WorkerError::Busy.into());
+    }
     sel.apply(snap).map_err(|_| Fail::Reset)
-}
-
-struct Loaded {
-    bytes: Vec<u8>,
-    _permit: Option<OwnedSemaphorePermit>,
-}
-
-type Load<'a> = Pin<Box<dyn Future<Output = (usize, Result<Loaded, WorkerError>)> + Send + 'a>>;
-
-/// Reads messages from the Worker a few at a time, in order, within the shared memory budget. It waits for budget
-/// only when nothing of its own is in flight, so sessions never wait on each other's unread messages.
-struct Loader<'a> {
-    worker: &'a Worker,
-    budget: &'a Arc<Semaphore>,
-    need: Need,
-    queue: VecDeque<(usize, String, u64)>,
-    inflight: FuturesOrdered<Load<'a>>,
-}
-
-impl<'a> Loader<'a> {
-    fn new(worker: &'a Worker, budget: &'a Arc<Semaphore>, need: Need, queue: VecDeque<(usize, String, u64)>) -> Self {
-        Self {
-            worker,
-            budget,
-            need,
-            queue,
-            inflight: FuturesOrdered::new(),
-        }
-    }
-
-    fn kib(&self, size: u64) -> u32 {
-        let bytes = match self.need {
-            Need::Header => size.min(HEAD_LIMIT as u64),
-            _ => size.min(MAX_MESSAGE_BYTES),
-        };
-        bytes.div_ceil(1024).max(1) as u32
-    }
-
-    async fn next(&mut self) -> Option<(usize, Result<Loaded, WorkerError>)> {
-        if self.need == Need::Meta {
-            return self.queue.pop_front().map(|(i, ..)| {
-                (
-                    i,
-                    Ok(Loaded {
-                        bytes: vec![],
-                        _permit: None,
-                    }),
-                )
-            });
-        }
-        while self.inflight.len() < LOAD_CONCURRENCY {
-            let Some(&(_, _, size)) = self.queue.front() else { break };
-            let kib = self.kib(size);
-            let permit = if self.inflight.is_empty() {
-                self.budget.clone().acquire_many_owned(kib).await.ok()?
-            } else {
-                match self.budget.clone().try_acquire_many_owned(kib) {
-                    Ok(p) => p,
-                    Err(_) => break,
-                }
-            };
-            let Some((i, key, _)) = self.queue.pop_front() else {
-                break;
-            };
-            let (worker, need) = (self.worker, self.need);
-            self.inflight.push_back(Box::pin(async move {
-                let bytes = load(worker, &key, need).await;
-                (
-                    i,
-                    bytes.map(|bytes| Loaded {
-                        bytes,
-                        _permit: Some(permit),
-                    }),
-                )
-            }));
-        }
-        self.inflight.next().await
-    }
-}
-
-async fn load(worker: &Worker, key: &str, need: Need) -> Result<Vec<u8>, WorkerError> {
-    let mut resp = worker.body(key).await?;
-    let mut out = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(WorkerError::transport)? {
-        let from = out.len().saturating_sub(3);
-        out.extend_from_slice(&chunk);
-        if need == Need::Header {
-            if let Some(p) = memchr::memmem::find(&out[from..], b"\r\n\r\n") {
-                out.truncate(from + p + 4);
-                break;
-            }
-            if out.len() >= HEAD_LIMIT {
-                out.truncate(HEAD_LIMIT);
-                break;
-            }
-        } else if out.len() as u64 > MAX_MESSAGE_BYTES {
-            return Err(WorkerError::BadResponse("message larger than 25 MiB".into()));
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        conn::{Budgets, ClientShare, Totals},
+        net::Penalty,
+        worker::{Connector, hostile},
+    };
+    use tokio::io::{AsyncBufReadExt, BufReader, DuplexStream};
+    use tokio_util::sync::CancellationToken;
+
+    const PASSWORD: &str = "abcdefghijklmnopqrstuvwxyz234567";
+
+    fn shared(worker_url: String) -> Arc<Shared> {
+        Arc::new(Shared {
+            connector: Connector::new(Some(worker_url)).unwrap(),
+            penalty: Penalty::default(),
+            totals: Totals::new(),
+            shutdown: CancellationToken::new(),
+            hostname: "test".into(),
+        })
+    }
+
+    /// An IMAP session on an in-memory stream, as one client (its own IP and budget share).
+    fn open(shared: &Arc<Shared>, ip: &str) -> (Client, tokio::task::JoinHandle<()>) {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let conn = Conn {
+            client: ip.parse().unwrap(),
+            id: 0,
+            budgets: Budgets::new(&shared.totals, &ClientShare::new()),
+            preauth: None,
+        };
+        let task = tokio::spawn(serve(Box::new(server), shared.clone(), conn));
+        (Client(BufReader::new(client)), task)
+    }
+
+    struct Client(BufReader<DuplexStream>);
+
+    impl Client {
+        async fn send(&mut self, line: &str) {
+            self.0
+                .get_mut()
+                .write_all(format!("{line}\r\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        /// Sends a command and returns everything up to its tagged answer, which must be OK.
+        async fn ok(&mut self, line: &str) -> String {
+            self.send(line).await;
+            let tag = format!("{} ", line.split(' ').next().unwrap());
+            let mut all = String::new();
+            loop {
+                let mut buf = vec![];
+                assert!(self.0.read_until(b'\n', &mut buf).await.unwrap() > 0, "closed: {all}");
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                all.push_str(&text);
+                if text.starts_with(&tag) {
+                    assert!(text.starts_with(&format!("{tag}OK")), "{all}");
+                    return all;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_worker_holds_no_one_else_up_and_a_hangup_frees_its_budget() {
+        let shared = shared(hostile::serve().await);
+        let full = shared.totals.transfer_available();
+        let (mut hog, hog_task) = open(&shared, "198.51.100.1");
+        hog.ok(&format!("a LOGIN hog@x.test {PASSWORD}")).await;
+        hog.ok("b SELECT INBOX").await;
+        // Eight messages of 25 MiB: one /bodies call at a time, and its Worker never answers.
+        hog.send("c UID FETCH 1:8 BODY.PEEK[]").await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while shared.totals.transfer_available() == full {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            full - shared.totals.transfer_available(),
+            25 << 10,
+            "one message, not all eight"
+        );
+
+        let (mut victim, _victim_task) = open(&shared, "198.51.100.2");
+        victim.ok(&format!("a LOGIN ada@x.test {PASSWORD}")).await;
+        victim.ok("b SELECT INBOX").await;
+        let answer = tokio::time::timeout(Duration::from_secs(5), victim.ok("c UID FETCH 1:2 BODY.PEEK[]"))
+            .await
+            .expect("another session is served while the hog's Worker stalls");
+        assert!(answer.contains("hello"), "{answer}");
+
+        drop(hog);
+        tokio::time::timeout(Duration::from_secs(5), hog_task)
+            .await
+            .expect("a hangup ends the session during the Worker call")
+            .unwrap();
+        assert_eq!(shared.totals.transfer_available(), full);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_literal_before_login_cannot_outlive_the_login_deadline() {
+        let shared = shared("http://127.0.0.1:9".into());
+        let (mut client, task) = open(&shared, "198.51.100.3");
+        let started = Instant::now();
+        client.send("a LOGIN {100}").await;
+        // The gateway asks for the literal, which never comes.
+        tokio::time::timeout(PREAUTH_TIMEOUT + Duration::from_secs(1), task)
+            .await
+            .expect("closed by the login deadline, not the 30 minute idle timeout")
+            .unwrap();
+        assert!(started.elapsed() >= PREAUTH_TIMEOUT - Duration::from_secs(1));
+    }
 
     #[test]
     fn literals_at_line_end() {
@@ -1157,6 +1317,21 @@ mod tests {
             detail: String::new(),
         };
         assert!(worker_reply(&transport).0.starts_with("NO [UNAVAILABLE]"));
+    }
+
+    #[test]
+    fn batches_fit_the_session_share_and_the_uid_limit() {
+        const MIB: u32 = 1 << 20;
+        assert_eq!(batches(&[]), [] as [Range<usize>; 0]);
+        assert_eq!(batches(&[1; 250]), [0..100, 100..200, 200..250]);
+        assert_eq!(batches(&[10 * MIB, 10 * MIB, 10 * MIB, 10 * MIB]), [0..3, 3..4]);
+        assert_eq!(batches(&[MAX_FETCH_BYTES, 6 * MIB, MAX_FETCH_BYTES]), [0..2, 2..3]);
+        assert_eq!(batches(&[MAX_FETCH_BYTES, 7 * MIB]), [0..1, 1..2]);
+        assert_eq!(batches(&[u32::MAX, 1]), [0..1, 1..2]);
+        assert_eq!(frame_max(10 << 20, Need::Header), MAX_HEAD);
+        assert_eq!(frame_max(u32::MAX, Need::Full), MAX_FETCH_BYTES);
+        assert_eq!(header_block(b"A: b\r\n\r\nbody"), b"A: b\r\n\r\n");
+        assert_eq!(header_block(b"A: b\r\n"), b"A: b\r\n");
     }
 
     #[test]

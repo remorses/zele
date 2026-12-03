@@ -11,7 +11,7 @@ mod smtp;
 mod worker;
 
 use anyhow::{Context, Result, bail};
-use conn::{BODY_BUDGET_KIB, Shared, Transport};
+use conn::{Budgets, Conn, Shared, Totals, Transport};
 use net::{Admission, Penalty, Proxied};
 use std::{
     env,
@@ -25,7 +25,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
 };
 use tokio_rustls::{
     TlsAcceptor,
@@ -38,8 +38,12 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, info, warn};
 
 const MAX_CONNECTIONS: usize = 2000;
+/// Connections that have not logged in yet. Smaller than MAX_CONNECTIONS, so they can't take every place.
+const MAX_PREAUTH_CONNECTIONS: usize = 500;
 /// Apple Mail and Thunderbird open a few connections per account, and a household or office shares one address.
 const MAX_CONNECTIONS_PER_CLIENT: usize = 30;
+/// Per IPv6 /48, the block one site usually holds: one /48 has 65,536 /64 blocks.
+const MAX_CONNECTIONS_PER_SITE: usize = 200;
 const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time sessions get to finish their command after SIGTERM. fly.toml's kill_timeout is longer.
@@ -128,15 +132,16 @@ async fn main() -> Result<()> {
     let shared = Arc::new(Shared {
         connector: worker::Connector::new(c.worker_url.clone())?,
         penalty: Penalty::default(),
-        bodies: Arc::new(Semaphore::new(BODY_BUDGET_KIB as usize)),
+        totals: Totals::new(),
         shutdown: shutdown.clone(),
         hostname: c.hostname.clone(),
     });
     let gate = Gate {
         shared,
         front,
-        admission: Admission::new(MAX_CONNECTIONS_PER_CLIENT),
+        admission: Admission::new(MAX_CONNECTIONS_PER_CLIENT, MAX_CONNECTIONS_PER_SITE),
         slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        preauth: Arc::new(Semaphore::new(MAX_PREAUTH_CONNECTIONS)),
         tracker: TaskTracker::new(),
         ids: AtomicU64::new(0),
     };
@@ -190,6 +195,7 @@ struct Gate {
     front: Arc<Front>,
     admission: Arc<Admission>,
     slots: Arc<Semaphore>,
+    preauth: Arc<Semaphore>,
     tracker: TaskTracker,
     ids: AtomicU64,
 }
@@ -207,19 +213,28 @@ impl Gate {
                     }
                 },
             };
-            // Over the global limit the socket closes at once, before any work.
+            // Over the global limits the socket closes at once, before any work.
             let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+                continue;
+            };
+            let Ok(preauth) = self.preauth.clone().try_acquire_owned() else {
                 continue;
             };
             let gate = self.clone();
             self.tracker.spawn(async move {
-                gate.connection(tcp, peer, protocol).await;
+                gate.connection(tcp, peer, protocol, preauth).await;
                 drop(slot);
             });
         }
     }
 
-    async fn connection(&self, mut tcp: TcpStream, peer: SocketAddr, protocol: Protocol) {
+    async fn connection(
+        &self,
+        mut tcp: TcpStream,
+        peer: SocketAddr,
+        protocol: Protocol,
+        preauth: OwnedSemaphorePermit,
+    ) {
         let _ = tcp.set_nodelay(true);
         let client = match &*self.front {
             Front::Proxy => match tokio::time::timeout(PROXY_HEADER_TIMEOUT, net::read_proxy_header(&mut tcp)).await {
@@ -238,15 +253,21 @@ impl Gate {
             },
         };
         let id = self.ids.fetch_add(1, Ordering::Relaxed);
-        let Some(_ticket) = self.admission.admit(client) else {
+        let Some(ticket) = self.admission.admit(client) else {
             info!(session = id, %client, "too many connections from client");
             return refuse(stream, protocol).await;
         };
         info!(session = id, %client, ?protocol, "connected");
         let started = tokio::time::Instant::now();
+        let conn = Conn {
+            client,
+            id,
+            budgets: Budgets::new(&self.shared.totals, &ticket.share),
+            preauth: Some(preauth),
+        };
         match protocol {
-            Protocol::Imap => imap::serve(stream, self.shared.clone(), client, id).await,
-            Protocol::Smtp => smtp::serve(stream, self.shared.clone(), client, id).await,
+            Protocol::Imap => imap::serve(stream, self.shared.clone(), conn).await,
+            Protocol::Smtp => smtp::serve(stream, self.shared.clone(), conn).await,
         }
         info!(session = id, seconds = started.elapsed().as_secs(), "closed");
     }

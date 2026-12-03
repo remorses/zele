@@ -628,6 +628,43 @@ def _():
     return resp.decode()
 
 
+@step("a list split by 452 goes out in a second transaction with the same Message-ID")
+def _():
+    mid = f"<split-{time.time()}@example.test>"
+    s = smtp()
+    s.login(ADDRESS, PASSWORD)
+    check(s.docmd(f"MAIL FROM:<{ADDRESS}>")[0] == 250, "MAIL")
+    codes = [s.docmd(f"RCPT TO:<split{i}@example.org>")[0] for i in range(51)]
+    check(codes[:50] == [250] * 50 and codes[50] == 452, codes[-3:])
+    code, resp = s.data(message(message_id=mid))
+    check(code == 250 and b"Already" not in resp, (code, resp))
+    # The mail app sends the rest in a new transaction: a normal send, not a duplicate.
+    s.mail(ADDRESS)
+    s.rcpt("split50@example.org")
+    code, resp = s.data(message(message_id=mid))
+    check(code == 250 and b"Already" not in resp, (code, resp))
+    s.mail(ADDRESS)
+    s.rcpt("split50@example.org")
+    code, resp = s.data(message(message_id=mid))
+    check(code == 250 and b"Already sent" in resp, (code, resp))
+    s.quit()
+
+
+@step("DATA with a bare LF or a bare CR answers 554 5.6.0")
+def _():
+    s = smtp()
+    s.login(ADDRESS, PASSWORD)
+    for raw in [
+        message().replace("Hello.\r\n", "Hello.\nbare\r\n").encode(),
+        message().replace("Subject: gateway test\r\n", "Subject: hi\rFrom: boss@example.test\r\n").encode(),
+    ]:
+        s.mail(ADDRESS)
+        s.rcpt("friend@example.org")
+        code, resp = s.data(raw)
+        check(code == 554 and b"5.6.0" in resp, (code, resp))
+    s.quit()
+
+
 @step("SIZE over 25 MiB answers 552 at MAIL; a 26 MiB body answers 552 at the end")
 def _():
     s = smtp()

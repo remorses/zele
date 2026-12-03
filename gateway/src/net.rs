@@ -1,6 +1,7 @@
 //! Network edges: the PROXY protocol v2 header from Fly's proxy, the SSRF filter for Worker addresses, and per-IP
 //! admission (connection counts and the growing delay after failed logins).
 
+use crate::conn::ClientShare;
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -195,35 +196,69 @@ impl ClientKey {
     }
 }
 
-/// Open connections per client.
-pub struct Admission {
-    max_per_client: usize,
-    open: Mutex<HashMap<ClientKey, usize>>,
+/// The IPv6 /48 of an address, the block one site usually holds. None for IPv4.
+fn site_of(ip: IpAddr) -> Option<Ipv6Addr> {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            Some(Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0))
+        }
+        IpAddr::V4(_) => None,
+    }
 }
 
+/// Open connections per client and per IPv6 site, and each client's share of the shared budgets.
+pub struct Admission {
+    per_client: usize,
+    per_site: usize,
+    open: Mutex<Open>,
+}
+
+#[derive(Default)]
+struct Open {
+    clients: HashMap<ClientKey, (usize, Arc<ClientShare>)>,
+    sites: HashMap<Ipv6Addr, usize>,
+}
+
+/// One admitted connection. The client's share lives while the client has a connection open.
 pub struct Ticket {
     admission: Arc<Admission>,
     key: ClientKey,
+    site: Option<Ipv6Addr>,
+    pub share: Arc<ClientShare>,
 }
 
 impl Admission {
-    pub fn new(max_per_client: usize) -> Arc<Self> {
+    pub fn new(per_client: usize, per_site: usize) -> Arc<Self> {
         Arc::new(Self {
-            max_per_client,
-            open: Mutex::new(HashMap::new()),
+            per_client,
+            per_site,
+            open: Mutex::new(Open::default()),
         })
     }
+
     pub fn admit(self: &Arc<Self>, ip: IpAddr) -> Option<Ticket> {
         let key = ClientKey::of(ip);
+        let site = site_of(ip);
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        let n = open.entry(key).or_insert(0);
-        if *n >= self.max_per_client {
+        let client_full = open.clients.get(&key).is_some_and(|(n, _)| *n >= self.per_client);
+        let site_full = site.is_some_and(|s| open.sites.get(&s).is_some_and(|n| *n >= self.per_site));
+        if client_full || site_full {
             return None;
         }
+        if let Some(s) = site {
+            *open.sites.entry(s).or_insert(0) += 1;
+        }
+        let (n, share) = open
+            .clients
+            .entry(key)
+            .or_insert_with(|| (0, Arc::new(ClientShare::new())));
         *n += 1;
         Some(Ticket {
             admission: self.clone(),
             key,
+            site,
+            share: share.clone(),
         })
     }
 }
@@ -231,10 +266,18 @@ impl Admission {
 impl Drop for Ticket {
     fn drop(&mut self) {
         let mut open = self.admission.open.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = open.get_mut(&self.key) {
+        if let Some((n, _)) = open.clients.get_mut(&self.key) {
             *n -= 1;
             if *n == 0 {
-                open.remove(&self.key);
+                open.clients.remove(&self.key);
+            }
+        }
+        if let Some(site) = self.site
+            && let Some(n) = open.sites.get_mut(&site)
+        {
+            *n -= 1;
+            if *n == 0 {
+                open.sites.remove(&site);
             }
         }
     }
@@ -244,6 +287,7 @@ const FIRST_FAILURE_DELAY: Duration = Duration::from_secs(1);
 const MAX_FAILURE_DELAY: Duration = Duration::from_secs(30);
 /// Failures older than this are forgotten.
 const FAILURE_MEMORY: Duration = Duration::from_secs(15 * 60);
+/// Clients remembered at most, over both generations.
 const MAX_TRACKED_CLIENTS: usize = 100_000;
 
 /// The wait before answering the n-th failed login of a client: 1 s, 2 s, 4 s, ... up to 30 s.
@@ -254,26 +298,50 @@ pub fn failure_delay(failures: u32) -> Duration {
 
 /// Failed logins per client, for a growing delay. Successful logins do not reset it, so one valid account
 /// can't be used to clear the count while guessing others.
+///
+/// Two generations keep it bounded without scanning: new failures go to `current`; when it is full or older than
+/// FAILURE_MEMORY it becomes `previous` and the old `previous` is dropped whole.
 #[derive(Default)]
 pub struct Penalty {
-    failures: Mutex<HashMap<ClientKey, (u32, Instant)>>,
+    failures: Mutex<Generations>,
+}
+
+#[derive(Default)]
+struct Generations {
+    current: HashMap<ClientKey, (u32, Instant)>,
+    previous: HashMap<ClientKey, (u32, Instant)>,
+    started: Option<Instant>,
 }
 
 impl Penalty {
     /// Records a failure and returns how long to wait before answering it.
     pub fn fail(&self, ip: IpAddr, now: Instant) -> Duration {
-        let mut map = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() >= MAX_TRACKED_CLIENTS {
-            map.retain(|_, (_, last)| now.duration_since(*last) < FAILURE_MEMORY);
+        let mut g = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        let expired = g.started.is_none_or(|t| now.duration_since(t) >= FAILURE_MEMORY);
+        if expired || g.current.len() >= MAX_TRACKED_CLIENTS / 2 {
+            g.previous = std::mem::take(&mut g.current);
+            g.started = Some(now);
         }
         let key = ClientKey::of(ip);
-        let entry = map.entry(key).or_insert((0, now));
-        if now.duration_since(entry.1) >= FAILURE_MEMORY {
-            entry.0 = 0;
-        }
-        entry.0 = entry.0.saturating_add(1);
-        entry.1 = now;
-        failure_delay(entry.0)
+        let (count, last) = g
+            .current
+            .get(&key)
+            .or_else(|| g.previous.get(&key))
+            .copied()
+            .unwrap_or((0, now));
+        let count = if now.duration_since(last) >= FAILURE_MEMORY {
+            1
+        } else {
+            count.saturating_add(1)
+        };
+        g.current.insert(key, (count, now));
+        failure_delay(count)
+    }
+
+    #[cfg(test)]
+    fn tracked(&self) -> usize {
+        let g = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        g.current.len() + g.previous.len()
     }
 }
 
@@ -407,14 +475,22 @@ mod tests {
     }
 
     #[test]
-    fn admission_counts_per_client_and_ipv6_per_64() {
-        let a = Admission::new(2);
+    fn admission_counts_per_client_ipv6_per_64_and_per_48() {
+        let a = Admission::new(2, 3);
         let t1 = a.admit(ip("2001:db8:1:2::1")).unwrap();
-        let _t2 = a.admit(ip("2001:db8:1:2::ffff")).unwrap();
+        let t2 = a.admit(ip("2001:db8:1:2::ffff")).unwrap();
+        assert!(Arc::ptr_eq(&t1.share, &t2.share), "one share per client");
         assert!(a.admit(ip("2001:db8:1:2:3::")).is_none());
-        assert!(a.admit(ip("2001:db8:1:3::1")).is_some());
+        let t3 = a.admit(ip("2001:db8:1:3::1")).unwrap();
+        assert!(!Arc::ptr_eq(&t1.share, &t3.share));
+        // The /48 is full now, though this /64 has no connection yet.
+        assert!(a.admit(ip("2001:db8:1:4::1")).is_none());
+        assert!(a.admit(ip("2001:db8:2::1")).is_some());
         drop(t1);
         assert!(a.admit(ip("2001:db8:1:2::9")).is_some());
+        let v4 = Admission::new(1, 1);
+        let _a = v4.admit(ip("198.51.100.1")).unwrap();
+        assert!(v4.admit(ip("198.51.100.2")).is_some(), "IPv4 has no site limit");
         assert_eq!(ClientKey::of(ip("::ffff:1.2.3.4")), ClientKey::of(ip("1.2.3.4")));
     }
 
@@ -430,5 +506,26 @@ mod tests {
         assert_eq!(p.fail(client, t), Duration::from_secs(2));
         assert_eq!(p.fail(ip("198.51.100.8"), t), Duration::from_secs(1));
         assert_eq!(p.fail(client, t + FAILURE_MEMORY), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_failure_map_stays_bounded_and_keeps_recent_clients() {
+        let p = Penalty::default();
+        let t = Instant::now();
+        let client = ip("198.51.100.7");
+        assert_eq!(p.fail(client, t), Duration::from_secs(1));
+        for n in 0..MAX_TRACKED_CLIENTS as u32 * 2 {
+            p.fail(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n)), t);
+            assert!(p.tracked() <= MAX_TRACKED_CLIENTS);
+        }
+        let p = Penalty::default();
+        p.fail(client, t);
+        // A rotation by time keeps the client in the previous generation.
+        assert_eq!(p.fail(client, t + FAILURE_MEMORY / 2), Duration::from_secs(2));
+        p.fail(ip("198.51.100.8"), t + FAILURE_MEMORY + Duration::from_secs(1));
+        assert_eq!(
+            p.fail(client, t + FAILURE_MEMORY + Duration::from_secs(2)),
+            Duration::from_secs(4)
+        );
     }
 }

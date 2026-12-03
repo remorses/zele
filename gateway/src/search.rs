@@ -4,7 +4,11 @@
 //! Adapted from third-party code (MIT, Copyright (c) 2026 Anomaly Innovations, Inc., see NOTICE),
 //! without its store index and MODSEQ keys.
 
-use crate::{fetch::Need, fetch::header_end, mailbox::ranges, worker::Entry};
+use crate::{
+    fetch::Need,
+    fetch::header_end,
+    mailbox::{Keywords, Meta, ranges},
+};
 use imap_codec::imap_types::{search::SearchKey as K, sequence::SequenceSet};
 use mail_parser::{Header, HeaderForm, Message, MessageParser};
 use std::cell::OnceCell;
@@ -65,7 +69,8 @@ fn decoded(h: &Header<'_>) -> String {
 
 /// One message under test; its header block and its MIME parts are parsed at most once.
 struct Probe<'a> {
-    e: &'a Entry,
+    e: &'a Meta,
+    keywords: &'a Keywords,
     raw: &'a [u8],
     seq: u32,
     last: u32,
@@ -99,9 +104,12 @@ impl<'a> Probe<'a> {
         let d = self.headers()?.date()?;
         chrono::NaiveDate::from_ymd_opt(i32::from(d.year), u32::from(d.month), u32::from(d.day))
     }
+    fn has(&self, flag: &str) -> bool {
+        self.e.flags.has(flag, self.keywords)
+    }
     fn matches(&self, k: &K<'_>) -> bool {
         let e = self.e;
-        let date = e.date.date_naive();
+        let date = e.date().date_naive();
         match k {
             K::And(v) => v.as_ref().iter().all(|k| self.matches(k)),
             K::Or(a, b) => self.matches(a) || self.matches(b),
@@ -110,26 +118,26 @@ impl<'a> Probe<'a> {
             K::Uid(s) => contains(s, e.uid, self.uid_max),
             K::All | K::Old => true,
             K::New | K::Recent => false,
-            K::Seen => e.has("\\Seen"),
-            K::Unseen => !e.has("\\Seen"),
-            K::Deleted => e.has("\\Deleted"),
-            K::Undeleted => !e.has("\\Deleted"),
-            K::Flagged => e.has("\\Flagged"),
-            K::Unflagged => !e.has("\\Flagged"),
-            K::Answered => e.has("\\Answered"),
-            K::Unanswered => !e.has("\\Answered"),
-            K::Draft => e.has("\\Draft"),
-            K::Undraft => !e.has("\\Draft"),
-            K::Keyword(a) => e.has(a.inner()),
-            K::Unkeyword(a) => !e.has(a.inner()),
+            K::Seen => self.has("\\Seen"),
+            K::Unseen => !self.has("\\Seen"),
+            K::Deleted => self.has("\\Deleted"),
+            K::Undeleted => !self.has("\\Deleted"),
+            K::Flagged => self.has("\\Flagged"),
+            K::Unflagged => !self.has("\\Flagged"),
+            K::Answered => self.has("\\Answered"),
+            K::Unanswered => !self.has("\\Answered"),
+            K::Draft => self.has("\\Draft"),
+            K::Undraft => !self.has("\\Draft"),
+            K::Keyword(a) => self.has(a.inner()),
+            K::Unkeyword(a) => !self.has(a.inner()),
             K::Before(d) => date < *d.as_ref(),
             K::On(d) => date == *d.as_ref(),
             K::Since(d) => date >= *d.as_ref(),
             K::SentBefore(d) => self.sent().is_some_and(|s| s < *d.as_ref()),
             K::SentOn(d) => self.sent() == Some(*d.as_ref()),
             K::SentSince(d) => self.sent().is_some_and(|s| s >= *d.as_ref()),
-            K::Larger(s) => e.size > u64::from(*s),
-            K::Smaller(s) => e.size < u64::from(*s),
+            K::Larger(s) => e.size > *s,
+            K::Smaller(s) => e.size < *s,
             K::Body(n) => {
                 contains_ci(&self.raw[header_end(self.raw)..], n.as_ref()) || self.text_parts_have(n.as_ref())
             }
@@ -167,10 +175,20 @@ impl<'a> Probe<'a> {
     }
 }
 
+/// Where a message is in the folder: its sequence number, the last one, and the highest UID.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub seq: u32,
+    pub last: u32,
+    pub uid_max: u32,
+}
+
 /// Whether a message matches every key (SEARCH's implicit AND). `raw` holds what `need` asked for.
-pub fn matches_all(keys: &[K<'_>], e: &Entry, raw: &[u8], seq: u32, last: u32, uid_max: u32) -> bool {
+pub fn matches_all(keys: &[K<'_>], e: &Meta, keywords: &Keywords, raw: &[u8], at: Place) -> bool {
+    let Place { seq, last, uid_max } = at;
     let p = Probe {
         e,
+        keywords,
         raw,
         seq,
         last,
@@ -220,13 +238,15 @@ mod tests {
 
     const MAIL: &[u8] = b"From: Ada Lovelace <Ada@Example.COM>\r\nTo: bob@b.test, \"Carol\" <carol@c.test>\r\nCc: dave@d.test\r\nSubject: Quarterly REPORT\r\nX-Tag:   Spaced Value  \r\nDate: Fri, 2 Jan 2026 03:04:05 +0000\r\n\r\nHello WORLD, caf\xc3\xa9 body\r\n";
 
-    fn entry() -> Entry {
-        Entry {
+    fn entry(keywords: &mut Keywords) -> Meta {
+        let seen = crate::mailbox::system_bit("\\Seen").unwrap();
+        Meta {
             uid: 1,
-            key: "k".into(),
-            size: MAIL.len() as u64,
-            date: chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z").unwrap(),
-            flags: vec!["\\Seen".into(), "$label1".into()],
+            size: MAIL.len() as u32,
+            date: chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+                .unwrap()
+                .timestamp(),
+            flags: crate::mailbox::Flags::new(seen, &["$label1".into()], keywords),
             modseq: 1,
         }
     }
@@ -234,7 +254,14 @@ mod tests {
         AString::try_from(v.to_owned()).unwrap()
     }
     fn hit(k: K<'_>, raw: &[u8]) -> bool {
-        matches_all(&[k], &entry(), raw, 1, 1, 1)
+        let mut keywords = Keywords::default();
+        let e = entry(&mut keywords);
+        let at = Place {
+            seq: 1,
+            last: 1,
+            uid_max: 1,
+        };
+        matches_all(&[k], &e, &keywords, raw, at)
     }
 
     #[test]
