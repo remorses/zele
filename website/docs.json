@@ -25,7 +25,7 @@
       {
         "group": "Getting Started",
         "icon": "lucide:rocket",
-        "pages": ["index", "docs/cloudflare-mail"]
+        "pages": ["index", "docs/cloudflare-mail", "docs/mail-apps"]
       },
       {
         "group": "Legal",

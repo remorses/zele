@@ -1,0 +1,169 @@
+---
+$schema: https://holocron.so/frontmatter.json
+title: "IMAP and SMTP for Apple Mail, Thunderbird and phones"
+sidebarTitle: "Mail apps (IMAP)"
+description: "Read and send your custom-domain mail in Apple Mail, Thunderbird or a phone. One command turns on IMAP and SMTP with an app password."
+icon: "lucide:smartphone"
+prompt: |
+  Explain mail app access (IMAP and SMTP) for custom-domain mail from
+  @/zele/src/commands/domain.ts, @/zele/src/cloudflare-api.ts,
+  @/zele/src/mail-keys.ts, @/domain-worker/src/ and @/gateway/README.md,
+  with the gateway contract in @/docs/imap-gateway.md.
+  Show the one enable command and the settings box it prints, how to add the
+  account in Apple Mail, iPhone and Thunderbird, app passwords per device,
+  the data flow through the zele gateway and what that means for privacy,
+  limits (no push, fixed folders), sending rules, how to turn it off and
+  common problems.
+---
+
+**Use any mail app with the mailbox that `zele domain setup` hosts in your Cloudflare account.** It is off until you turn it on for an address:
+
+```bash
+zele domain imap enable hello@example.com
+```
+
+The command prints everything the mail app asks for. The **app password is shown once**, so copy it now.
+
+```
+┌──────────────────────────────────────────────────────┐
+│  Mail app settings                                   │
+│                                                      │
+│  Email      hello@example.com                        │
+│  Username   hello@example.com                        │
+│  Password   amca-4ia6-7mzu-sfct-d2x4-h6tn-fxxh-irkw  │
+│                                                      │
+│  Incoming   IMAP  mail.zele.sh  port 993  SSL/TLS    │
+│  Outgoing   SMTP  mail.zele.sh  port 465  SSL/TLS    │
+└──────────────────────────────────────────────────────┘
+```
+
+You need a domain that is already set up. See [Cloudflare mail](./cloudflare-mail.mdx) for `zele domain setup`.
+
+## Add the account to a mail app
+
+Every mail app asks for the **same six values**. Use the full address as the username for both servers.
+
+| Setting         | Value                                    |
+| --------------- | ---------------------------------------- |
+| Account type    | IMAP                                     |
+| Username        | the full address, `hello@example.com`    |
+| Password        | the app password                         |
+| Incoming server | `mail.zele.sh`, port 993, SSL/TLS        |
+| Outgoing server | `mail.zele.sh`, port 465, SSL/TLS        |
+| Authentication  | password (also called "normal password") |
+
+Mail apps cannot find these servers by themselves, so pick the **manual setup**:
+
+- **Apple Mail on a Mac:** Mail, then Add Account, then **Other Mail Account**. Enter the address and the app password. When Mail asks for servers, enter `mail.zele.sh` for incoming and outgoing.
+- **iPhone and iPad:** Settings, Mail, Mail Accounts, Add Account, **Other**, Add Mail Account. Choose IMAP. Fill the username and password for the outgoing server too, although iOS marks them optional.
+- **Thunderbird:** add a mail account, enter the address and the app password, then choose **Configure manually** and set both servers to SSL/TLS.
+
+<Aside>
+<Tip>
+The password works with or without the dashes, in upper or lower case. Typing it on a phone is fine.
+</Tip>
+</Aside>
+
+Menu names change between versions of these apps. The six values stay the same.
+
+## One password per device
+
+**Create a separate app password for each device**, so you can stop one device without touching the others.
+
+```bash
+zele domain password create hello@example.com --name laptop
+zele domain password list
+zele domain password delete k7qw93fd
+```
+
+A deleted password stops working **within a minute**. `list` shows the ID, address, label and creation date. It cannot show a password again: only a hash is stored.
+
+An app password is much weaker than your Cloudflare login, on purpose:
+
+- **One mailbox.** It opens the mailbox of its address and nothing else on the domain.
+- **One sender.** It can only send mail from that address.
+- **No account access.** It cannot change DNS, the Worker, or anything else in Cloudflare.
+
+## How it works
+
+Mail apps speak IMAP and SMTP. Cloudflare Workers speak HTTPS. The **zele mail gateway** translates between them and stores nothing.
+
+```diagram
+ Apple Mail  ──┐
+ Thunderbird ──┼──> mail.zele.sh ──HTTPS──> zele-mail.<domain>
+ phone       ──┘    zele gateway            Worker in your Cloudflare account
+                    IMAP 993, SMTP 465        │
+                    no storage                ├──> R2 bucket: raw .eml files
+                                              ├──> Durable Object: UIDs, read and star flags
+                                              └──> Email Sending: mail you send
+```
+
+`zele domain imap enable` makes three changes in **your** account:
+
+1. It adds an API to your `zele-domain-mail` Worker, with a rate limit and a small database (a Durable Object) for IMAP state.
+2. It connects the hostname `zele-mail.<domain>` to that Worker. Cloudflare creates the DNS record and the certificate.
+3. It stores the hash of the new app password in your R2 bucket.
+
+<Aside>
+<Info>
+The Worker decides everything from the app password. The gateway cannot pick a mailbox or a sender on its own.
+</Info>
+</Aside>
+
+The mail itself does not move. It stays in the same R2 bucket, in the same format the CLI reads.
+
+## What passes through zele
+
+**With mail apps turned on, your mail and the app password pass through the zele gateway in memory** when a mail app reads or sends. The gateway writes nothing to disk and its logs contain no passwords, subjects or message text.
+
+Without mail apps, nothing passes through zele servers, as described in [Cloudflare mail](./cloudflare-mail.mdx). The CLI never uses the gateway, also when mail apps are on.
+
+If you do not want any zele server in the path, you have two choices:
+
+- **Do not turn it on.** The CLI keeps working as before.
+- **Run the gateway yourself.** It is open source, in the `gateway/` folder of the [zele repository](https://github.com/remorses/zele). Your Worker accepts any gateway, because the app password is the only key. Point your mail app to your own host instead of `mail.zele.sh`.
+
+## Folders, flags and new mail
+
+- **Folders are fixed:** Inbox, Sent, Drafts, Archive and Trash. A mail app cannot create or rename folders.
+- **Read and star flags** set in a mail app are shared between all your mail apps. The CLI does not show them: it treats every stored message as read.
+- **Moves are shared.** A message you archive in a mail app shows in `zele mail list --folder archive`. A message you archive with the CLI disappears from the mail app's inbox within 15 minutes.
+- **No push yet.** Mail apps check for new mail on their own timer, usually every 1 to 15 minutes. A manual refresh shows new mail in a few seconds.
+- **Mail that exists when you turn this on** shows as read. Only mail that arrives later shows as unread.
+
+## Sending
+
+Mail apps send through the same **Cloudflare Email Sending** setup as `zele mail send`.
+
+- The **From address must be the address of the app password**. Other senders are refused.
+- **Workers Free** sends only to verified destination addresses. Sending to anyone needs Workers Paid, the same rule as for the CLI.
+- A message has at most **50 recipients** and **25 MiB**.
+- The mail app saves its own copy in Sent. You see it in `zele mail list --folder sent` too.
+
+<Aside>
+<Note>
+Cloudflare replaces the Message-ID of outgoing mail. Some mail apps then show a reply outside the thread of your sent message.
+</Note>
+</Aside>
+
+A message is **never sent twice**. If the result of a send is unknown, the mail app shows an error and the same message is not sent again. Write a new message in that case.
+
+## Turn it off
+
+```bash
+zele domain imap disable example.com --force
+```
+
+This removes the `zele-mail.<domain>` hostname and **deletes every app password** of the domain. Mail apps stop working at once. Stored mail and the CLI are not affected.
+
+`zele domain remove <domain>` does the same as part of removing the domain. `zele domain status <domain>` shows an `imap` line with the current state.
+
+## Problems
+
+| Problem                                      | What to do                                                                                             |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| "Authentication failed" in the mail app      | Check that the username is the full address. Create a new password with `zele domain password create`. |
+| It fails in the first minute after enabling  | The new hostname `zele-mail.<domain>` needs a moment. Try again.                                       |
+| Repeated wrong passwords become slow         | The gateway delays logins after failures from the same network, up to 30 seconds, for 15 minutes.      |
+| Sending fails with a plan or recipient error | Workers Free sends only to verified addresses. Check `zele domain status <domain>`.                    |
+| The mail app cannot create a folder          | Folders are fixed. Use Archive.                                                                        |

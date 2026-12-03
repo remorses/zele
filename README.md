@@ -185,10 +185,10 @@ Setup signs in to Cloudflare in the browser (OAuth, no API token to copy), then 
 |---|---|
 | Email Sending | onboards the domain (DKIM, SPF and bounce records) |
 | Email Routing | configures receiving DNS and routes mail to the Worker |
-| Worker `zele-domain-mail` | stores incoming mail in R2 through an email handler, with no mailbox HTTP API or shared secret |
+| Worker `zele-domain-mail` | stores incoming mail in R2 through an email handler, with no mailbox HTTP API or shared secret (unless you turn on [mail apps](#apple-mail-thunderbird-and-phones-imap-and-smtp)) |
 | R2 bucket `zele-domain-mail` | one mailbox per address: `<domain>/<mailbox>/<folder>/<stamp>.<index>` |
 
-**We do not receive or see your custom-domain emails through this architecture.** The CLI calls Cloudflare directly. There is no zele-operated mail proxy or storage. Messages still travel between Cloudflare and external senders or recipients, and the CLI downloads mail to your computer to read it. An agent that runs zele can see the output you give it. This differs from the hosted `@zele.sh` service above.
+**We do not receive or see your custom-domain emails through this architecture.** The CLI calls Cloudflare directly. There is no zele-operated mail proxy or storage. Messages still travel between Cloudflare and external senders or recipients, and the CLI downloads mail to your computer to read it. An agent that runs zele can see the output you give it. This differs from the hosted `@zele.sh` service above. The optional gateway for [mail apps](#apple-mail-thunderbird-and-phones-imap-and-smtp) is the one exception, and it is off by default.
 
 **No lock-in to zele.** You own the Worker, R2 bucket, and domain routing. Mail is stored as raw MIME messages that you can download as `.eml` files and import into another mail tool. You can change your domain's routing to another provider. OAuth credentials stay on your computer, and you can revoke zele's access in Cloudflare. Review the [open-source code](https://github.com/remorses/zele) before granting access. The setup command explains this before showing the OAuth link.
 
@@ -208,7 +208,55 @@ Run **`zele domain setup <domain>` again** after a zele upgrade to update the Wo
 
 `zele domain remove <domain>` stops zele routing and removes the local account. Mail stays in R2 unless you pass `--delete-mail`. The shared Worker, bucket, DNS records, and Email Sending configuration stay.
 
-Supported commands include list, read, search (`from:`, `to:`, `subject:`, `deliveredto:` and plain words), send, reply, forward, archive, trash, attachments, and watch. There is **no unread, star, spam, draft, label, or calendar support**. Read the [Cloudflare mail guide](./website/src/pages/docs/cloudflare-mail.mdx) for data flow, permissions, search limits, and removal details.
+Supported commands include list, read, search (`from:`, `to:`, `subject:`, `deliveredto:` and plain words), send, reply, forward, archive, trash, attachments, and watch. There is **no unread, star, spam, draft, label, or calendar support** in the CLI; mail apps get unread, star and drafts through IMAP. Read the [Cloudflare mail guide](./website/src/pages/docs/cloudflare-mail.mdx) for data flow, permissions, search limits, and removal details.
+
+#### Apple Mail, Thunderbird and phones (IMAP and SMTP)
+
+**Read and send your custom-domain mail in any mail app.** It is off until you turn it on for an address:
+
+```bash
+zele domain imap enable hello@example.com
+```
+
+The command prints what to type into the mail app. The app password is shown once.
+
+```
+┌──────────────────────────────────────────────────────┐
+│  Mail app settings                                   │
+│                                                      │
+│  Email      hello@example.com                        │
+│  Username   hello@example.com                        │
+│  Password   amca-4ia6-7mzu-sfct-d2x4-h6tn-fxxh-irkw  │
+│                                                      │
+│  Incoming   IMAP  mail.zele.sh  port 993  SSL/TLS    │
+│  Outgoing   SMTP  mail.zele.sh  port 465  SSL/TLS    │
+└──────────────────────────────────────────────────────┘
+```
+
+Use **one password per device**, so you can stop one device without touching the others:
+
+```bash
+zele domain password create hello@example.com --name laptop
+zele domain password list
+zele domain password delete k7qw93fd          # that mail app stops working within a minute
+zele domain imap disable example.com --force  # off for the whole domain, deletes its passwords
+```
+
+**How it works.** Mail apps connect to the zele mail gateway. It translates IMAP and SMTP into HTTPS calls to an API on **your own Worker**, at `zele-mail.<domain>`. Mail, read state and password hashes stay in your Cloudflare account.
+
+```
+ Apple Mail ─┐                                    your Cloudflare account
+ Thunderbird ─┼─► mail.zele.sh ──HTTPS──► zele-mail.<domain> ──► Worker zele-domain-mail
+ phone ───────┘   gateway, stores nothing                         ├─► R2 bucket (raw .eml, same as the CLI)
+                  IMAP 993, SMTP 465                              └─► Durable Object (UIDs, read and star flags)
+```
+
+> [!IMPORTANT]
+> zele runs the gateway. When a mail app reads or sends, your mail and the app password pass through it in memory. It stores nothing and the CLI never uses it. If you do not want this, do not turn it on.
+
+An app password opens **one mailbox** and can only send as its address. It cannot change your Cloudflare account. Sending keeps your Cloudflare plan rules: Workers Free sends only to verified addresses.
+
+**Limits.** There is no push yet: mail apps check for new mail on their own timer. Folders are fixed: Inbox, Sent, Drafts, Archive, Trash. The CLI does not show the read and star state that mail apps set. Read the [mail apps guide](./website/src/pages/docs/mail-apps.mdx) for per-app steps, privacy and problems. The gateway is open source, in `gateway/` of this repository; its contract with the Worker is in `docs/imap-gateway.md`.
 
 ### Account management
 
