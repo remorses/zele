@@ -1,0 +1,65 @@
+# Deploy: fly deploy --config gateway/fly.toml gateway/
+# TLS for mail.zele.sh: fly certs add mail.zele.sh -a zele-mail-gateway
+app = "zele-mail-gateway"
+primary_region = "iad"
+kill_signal = "SIGTERM"
+# Longer than the gateway's 20 s drain.
+kill_timeout = 30
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  ZELE_GATEWAY_IMAP_ADDR = "0.0.0.0:1993"
+  ZELE_GATEWAY_SMTP_ADDR = "0.0.0.0:1465"
+  ZELE_GATEWAY_HEALTH_ADDR = "0.0.0.0:8080"
+  ZELE_GATEWAY_HOSTNAME = "mail.zele.sh"
+  ZELE_LOG_FORMAT = "json"
+
+# IMAP: Fly terminates TLS and sends the client address in a PROXY v2 header.
+[[services]]
+  protocol = "tcp"
+  internal_port = 1993
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 993
+    handlers = ["tls", "proxy_proto"]
+    proxy_proto_options = { version = "v2" }
+
+  [services.concurrency]
+    type = "connections"
+    hard_limit = 2000
+    soft_limit = 1500
+
+# SMTP submission, implicit TLS.
+[[services]]
+  protocol = "tcp"
+  internal_port = 1465
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[services.ports]]
+    port = 465
+    handlers = ["tls", "proxy_proto"]
+    proxy_proto_options = { version = "v2" }
+
+  [services.concurrency]
+    type = "connections"
+    hard_limit = 2000
+    soft_limit = 1500
+
+[checks.health]
+  type = "http"
+  port = 8080
+  path = "/health"
+  interval = "15s"
+  timeout = "5s"
+  grace_period = "10s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
