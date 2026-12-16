@@ -6,12 +6,12 @@
 //   Worker (worker.ts) ── reads and writes message bytes in R2
 //          └─ RPC ─────► Mailbox ── index rows; lists R2 keys to find mail that email() or the CLI wrote
 //
-// The object never writes to R2. It can be deleted at any time: the next call rebuilds the index
-// from R2 with a new UIDVALIDITY (flags are lost, mail apps download the mailbox again).
+// Explicit Seen changes live in R2, so the next call can rebuild the index
+// from R2 with a new UIDVALIDITY (other flags are lost, mail apps download the mailbox again).
 // See docs/imap-gateway.md.
 
 import { DurableObject } from 'cloudflare:workers'
-import { CLOUDFLARE_FOLDERS, folderPrefix, parseObjectKey, stampTime, type CloudflareFolder } from '../../zele/src/mail-keys.ts'
+import { CLOUDFLARE_FOLDERS, decodeKeyIndex, isStamp, seenBody, seenPrefix, unreadFromSize, folderPrefix, parseObjectKey, stampTime, type CloudflareFolder } from '../../zele/src/mail-keys.ts'
 import { FLAG_DELETED, FLAG_SEEN, applyFlags, decodeFlags, discoveredFlags, encodeFlags, planSync, type Listed } from './mailbox-index.ts'
 
 const SCHEMA = `
@@ -88,6 +88,8 @@ function chunks<T>(items: T[], size: number): T[][] {
 export class Mailbox extends DurableObject<Env> {
   private readonly sql: SqlStorage
   private schemaReady = false
+  // Only query SQLite for markers changed since the last poll. Cold starts compare all markers.
+  private readonly applied = new Map<CloudflareFolder, Map<string, boolean>>()
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -100,8 +102,9 @@ export class Mailbox extends DurableObject<Env> {
   async folders({ scope, folder }: { scope: Scope; folder?: CloudflareFolder }): Promise<Folder[]> {
     await this.open()
     const wanted = folder ? [folder] : [...CLOUDFLARE_FOLDERS]
+    const overrides = await this.readOverrides(scope)
     // The R2 listings run together; each folder's index change is its own synchronous step.
-    await Promise.all(wanted.map((name) => this.refresh({ scope, folder: name })))
+    await Promise.all(wanted.map((name) => this.refresh({ scope, folder: name, overrides })))
     return wanted.map((name) => toFolder(this.folderRow(name)))
   }
 
@@ -112,7 +115,7 @@ export class Mailbox extends DurableObject<Env> {
    */
   async snapshot({ scope, folder, since, after = 0 }: { scope: Scope; folder: CloudflareFolder; since: number; after?: number }) {
     await this.open()
-    await this.refresh({ scope, folder })
+    await this.refresh({ scope, folder, overrides: await this.readOverrides(scope) })
     const query = since === 0
       ? 'SELECT uid, stamp, key, size, flags, modseq FROM Message WHERE folder = ? AND modseq > ? AND uid > ? ORDER BY uid LIMIT ?'
       : 'SELECT uid, stamp, key, size, flags, modseq FROM Message INDEXED BY MessageModseq WHERE folder = ? AND modseq > ? AND uid > ? ORDER BY uid LIMIT ?'
@@ -123,8 +126,18 @@ export class Mailbox extends DurableObject<Env> {
     return { folder: toFolder(this.folderRow(folder)), changed: rows.slice(0, SNAPSHOT_PAGE).map(toEntry), gone, more: rows.length > SNAPSHOT_PAGE }
   }
 
-  async flags({ folder, uids, mode, flags }: { folder: CloudflareFolder; uids: number[]; mode: 'add' | 'remove' | 'replace'; flags: string[] }): Promise<Folder> {
+  async flags({ scope, folder, uids, mode, flags }: { scope: Scope; folder: CloudflareFolder; uids: number[]; mode: 'add' | 'remove' | 'replace'; flags: string[] }): Promise<Folder> {
     await this.open()
+    // An explicit STORE wins even if SQLite has not yet observed a CLI mark. Other flags never write Seen.
+    const seen = flags.some((flag) => flag.toLowerCase() === FLAG_SEEN.toLowerCase())
+    if (seen || mode === 'replace') {
+      const body = seenBody(mode === 'remove' || !seen)
+      const prefix = seenPrefix(scope)
+      for (const batch of chunks(this.rowsByUid({ folder, uids }), SQL_PARAM_CHUNK)) {
+        await Promise.all(batch.map((row) => this.env.MAIL.put(prefix + row.stamp, body)))
+      }
+      this.applied.delete(folder)
+    }
     return this.ctx.storage.transactionSync(() => {
       const rows = this.rowsByUid({ folder, uids })
       this.change(folder, (change) => {
@@ -178,12 +191,14 @@ export class Mailbox extends DurableObject<Env> {
    */
   async transfer({ folder, to, items, copy }: { folder: CloudflareFolder; to: CloudflareFolder; items: Array<{ uid: number; item: Listed; flags: string[] }>; copy: boolean }) {
     await this.open()
+    this.applied.delete(to)
     return this.ctx.storage.transactionSync(() => {
       const sources = new Map(this.rowsByUid({ folder, uids: items.map((entry) => entry.uid) }).map((row) => [row.uid, row]))
       const pairs = this.change(to, (change) =>
         items.map(({ uid, item, flags: located }): [number, number] => {
           const source = sources.get(uid)
-          const flags = (source ? decodeFlags(source.flags) : located).filter((flag) => flag !== FLAG_DELETED)
+          const current = (source ? decodeFlags(source.flags) : located).filter((flag) => flag !== FLAG_DELETED)
+          const flags = applyFlags({ current, mode: located.includes(FLAG_SEEN) ? 'add' : 'remove', flags: [FLAG_SEEN] })
           return [uid, this.upsert({ folder: to, change, item, flags })]
         }),
       )
@@ -229,6 +244,7 @@ export class Mailbox extends DurableObject<Env> {
   async alarm(): Promise<void> {
     await this.ctx.storage.deleteAll()
     this.schemaReady = false
+    this.applied.clear()
   }
 
   // ── Internals ──
@@ -311,6 +327,41 @@ export class Mailbox extends DurableObject<Env> {
     return existing.uid
   }
 
+  /** Export v7 unseen rows before discovery can remove them. Never overwrite a newer CLI mark. */
+  private async exportLegacy(scope: Scope) {
+    const kv = this.ctx.storage.kv
+    const cursor = kv.get<{ folder: string; uid: number } | null>('legacy-seen')
+    if (cursor === null) return
+    const rows = this.sql.exec<{ folder: string; uid: number; stamp: string; key: string }>(
+      "SELECT folder, uid, stamp, key FROM Message WHERE (folder, uid) > (?, ?) AND instr(' ' || flags || ' ', ?) = 0 ORDER BY folder, uid LIMIT ?",
+      cursor?.folder ?? '', cursor?.uid ?? 0, ` ${FLAG_SEEN} `, SQL_PARAM_CHUNK,
+    ).toArray()
+    const prefix = seenPrefix(scope)
+    await Promise.all(rows.map(async (row) => {
+      if (decodeKeyIndex(parseObjectKey(row.key)?.index ?? '').u === 1) return
+      await this.env.MAIL.put(prefix + row.stamp, seenBody(true), { onlyIf: { etagDoesNotMatch: '*' } })
+    }))
+    const last = rows.at(-1)
+    kv.put('legacy-seen', last && rows.length === SQL_PARAM_CHUNK ? { folder: last.folder, uid: last.uid } : null)
+  }
+
+  private async readOverrides(scope: Scope) {
+    await this.exportLegacy(scope)
+    const prefix = seenPrefix(scope)
+    const overrides = new Map<string, boolean>()
+    let cursor: string | undefined
+    while (true) {
+      const page = await this.env.MAIL.list({ prefix, cursor, limit: R2_LIST_PAGE })
+      for (const object of page.objects) {
+        const stamp = object.key.slice(prefix.length)
+        const unread = unreadFromSize(object.size)
+        if (isStamp(stamp) && unread !== undefined) overrides.set(stamp, unread)
+      }
+      if (!page.truncated) return overrides
+      cursor = page.cursor
+    }
+  }
+
   private async listKeys({ scope, folder, top }: { scope: Scope; folder: CloudflareFolder; top: boolean }): Promise<Listed[]> {
     const prefix = folderPrefix({ ...scope, folder })
     const listed: Listed[] = []
@@ -331,12 +382,14 @@ export class Mailbox extends DurableObject<Env> {
    * FULL_SYNC_INTERVAL_MS, else only the newest keys. Other calls can run while R2 is listed, so the
    * plan is made and applied after the listing, in one synchronous step (see planSync).
    */
-  private async refresh({ scope, folder }: { scope: Scope; folder: CloudflareFolder }) {
+  private async refresh({ scope, folder, overrides }: { scope: Scope; folder: CloudflareFolder; overrides: Map<string, boolean> }) {
     const before = this.folderRow(folder)
-    const firstSync = before.syncedAt === 0
-    const full = firstSync || Date.now() - before.syncedAt > FULL_SYNC_INTERVAL_MS
+    const full = before.syncedAt === 0 || Date.now() - before.syncedAt > FULL_SYNC_INTERVAL_MS
     const listedAt = before.highestModseq
     const listed = await this.listKeys({ scope, folder, top: !full })
+    const concurrent = this.folderRow(folder).highestModseq !== listedAt
+    // Keep old rows until their flags have been exported, even after a CLI move.
+    const canRemove = full && this.ctx.storage.kv.get('legacy-seen') === null
 
     this.ctx.storage.transactionSync(() => {
       const known = full
@@ -347,13 +400,31 @@ export class Mailbox extends DurableObject<Env> {
       const expungedSince = new Set(
         this.sql.exec<{ stamp: string }>('SELECT stamp FROM Expunged INDEXED BY ExpungedModseq WHERE folder = ? AND modseq > ?', folder, listedAt).toArray().map((row) => row.stamp),
       )
-      const plan = planSync({ listed, known, expungedSince, listedAt, full })
-      const flags = discoveredFlags({ folder, firstSync })
+      const plan = planSync({ listed, known, expungedSince, listedAt, full: canRemove })
+      const previous = this.applied.get(folder)
+      const changed = [...overrides.keys()].filter((stamp) => previous?.get(stamp) !== overrides.get(stamp))
       this.change(folder, (change) => {
-        for (const item of plan.add) change.insert(item, flags)
+        for (const batch of chunks(changed, SQL_PARAM_CHUNK)) {
+          const rows = this.sql.exec<{ uid: number; stamp: string; flags: string }>(
+            `SELECT uid, stamp, flags FROM Message WHERE folder = ? AND stamp IN (${batch.map(() => '?').join(',')}) AND modseq <= ?`,
+            folder, ...batch, listedAt,
+          )
+          for (const row of rows.toArray()) {
+            const current = decodeFlags(row.flags)
+            const unread = overrides.get(row.stamp)
+            if (current.includes(FLAG_SEEN) !== unread) continue
+            change.setFlags(row.uid, applyFlags({ current, mode: unread ? 'remove' : 'add', flags: [FLAG_SEEN] }))
+          }
+        }
+        for (const item of plan.add) {
+          const unread = overrides.get(item.stamp) ?? decodeKeyIndex(parseObjectKey(item.key)?.index ?? '').u === 1
+          change.insert(item, discoveredFlags({ folder, unread }))
+        }
         for (const uid of plan.remove) change.remove(uid)
       })
-      if (full) this.sql.exec('UPDATE Folder SET syncedAt = ? WHERE name = ?', Date.now(), folder)
+      if (canRemove) this.sql.exec('UPDATE Folder SET syncedAt = ? WHERE name = ?', Date.now(), folder)
     })
+    if (concurrent) this.applied.delete(folder)
+    else this.applied.set(folder, overrides)
   }
 }

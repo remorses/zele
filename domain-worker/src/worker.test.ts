@@ -4,7 +4,7 @@
 import { runInDurableObject } from 'cloudflare:test'
 import { env, exports } from 'cloudflare:workers'
 import { expect, test } from 'vitest'
-import { appPasswordKey, encodeMailbox, generateAppPassword, hashAppSecret, parseObjectKey } from '../../zele/src/mail-keys.ts'
+import { appPasswordKey, encodeMailbox, generateAppPassword, hashAppSecret, messageKey, newStamp, parseObjectKey, seenBody, seenPrefix } from '../../zele/src/mail-keys.ts'
 import { receiveEmail } from './mail.ts'
 
 const address = 'hello@example.com'
@@ -59,22 +59,25 @@ test('gateway API flow', async () => {
   expect((await worker.fetch(new Request('https://x/rpc', { method: 'POST', headers: basic('short'), body: '{"op":"folders"}' }))).status).toBe(401)
   const spaced = await worker.fetch(new Request('https://x/rpc', { method: 'POST', headers: basic(generated.password.toUpperCase().replaceAll('-', ' ')), body: '{"op":"folders"}' }))
   expect(spaced.status).toBe(200)
-  expect(spaced.headers.get('x-zele-worker')).toBe('7')
+  expect(spaced.headers.get('x-zele-worker')).toBe('8')
 
-  // Mail that exists when IMAP is turned on counts as read.
+  // New deliveries stay unread even before the first IMAP sync.
   const first = await rpc({ op: 'folders' })
   const inbox = first.data.folders.find((folder: any) => folder.name === 'inbox')
   expect(first.data.address).toBe(address)
   expect(first.data.folders.map((folder: any) => folder.name)).toEqual(['inbox', 'sent', 'drafts', 'archive', 'trash'])
-  expect({ total: inbox.total, unseen: inbox.unseen, uidNext: inbox.uidNext }).toEqual({ total: 2, unseen: 0, uidNext: 3 })
+  expect({ total: inbox.total, unseen: inbox.unseen, uidNext: inbox.uidNext }).toEqual({ total: 2, unseen: 2, uidNext: 3 })
 
   const all = await rpc({ op: 'snapshot', folder: 'inbox', since: 0 })
-  expect(all.data.changed.map((entry: any) => [entry.uid, entry.flags])).toEqual([[1, ['\\Seen']], [2, ['\\Seen']]])
+  expect(all.data.changed.map((entry: any) => [entry.uid, entry.flags])).toEqual([[1, []], [2, []]])
   expect(all.data.gone).toEqual([])
+
+  await rpc({ op: 'flags', folder: 'inbox', uids: [1, 2], mode: 'add', flags: ['\\Seen'] })
+  const baseline = await rpc({ op: 'snapshot', folder: 'inbox', since: 0 })
 
   // New mail shows up in the next poll as a delta, unread.
   await deliver('three')
-  const delta = await rpc({ op: 'snapshot', folder: 'inbox', since: all.data.folder.highestModseq })
+  const delta = await rpc({ op: 'snapshot', folder: 'inbox', since: baseline.data.folder.highestModseq })
   expect(delta.data.changed.map((entry: any) => [entry.uid, entry.flags])).toEqual([[3, []]])
   expect(delta.data.folder.unseen).toBe(1)
 
@@ -82,6 +85,20 @@ test('gateway API flow', async () => {
   expect(flagged.data.folder.unseen).toBe(0)
   const afterFlags = await rpc({ op: 'snapshot', folder: 'inbox', since: delta.data.folder.highestModseq })
   expect(afterFlags.data.changed.map((entry: any) => [entry.uid, entry.flags])).toEqual([[3, ['\\Flagged', '\\Seen']]])
+
+  // A CLI mark changes the next delta, preserves keywords, and does not change the UID.
+  const marker = (key: string) => seenPrefix(scope) + parseObjectKey(key)!.stamp
+  const third = marker((await keys('inbox'))[0]!)
+  expect(await (await env.MAIL.get(third))?.text()).toBe('read')
+  await env.MAIL.put(third, seenBody(true))
+  const unread = await rpc({ op: 'snapshot', folder: 'inbox', since: afterFlags.data.folder.highestModseq })
+  expect(unread.data.folder.unseen).toBe(1)
+  expect(unread.data.changed.map((entry: any) => [entry.uid, entry.flags])).toEqual([[3, ['\\Flagged']]])
+  await env.MAIL.put(third, seenBody(false))
+  await rpc({ op: 'flags', folder: 'inbox', uids: [3], mode: 'add', flags: ['$test'] })
+  const read = await rpc({ op: 'snapshot', folder: 'inbox', since: unread.data.folder.highestModseq })
+  expect(read.data.folder.unseen).toBe(0)
+  expect(read.data.changed[0].flags).toEqual(['$test', '\\Flagged', '\\Seen'])
 
   // Bodies: several messages in one call, in request order, whole or only the head; a missing uid is marked.
   const three = afterFlags.data.changed[0]
@@ -104,14 +121,19 @@ test('gateway API flow', async () => {
   expect(afterMove.data.gone).toEqual([1])
 
   // Copy into the same folder: a second message with its own stamp and UID.
+  await env.MAIL.put(marker(keyTwo!), seenBody(true))
   const copied = await rpc({ op: 'move', folder: 'inbox', to: 'inbox', uids: [2], copy: true })
   expect(copied.data.pairs).toEqual([[2, 4]])
+  const copyKey = (await keys('inbox')).find((key) => key !== keyTwo && key !== keyThree)!
+  expect(await (await env.MAIL.get(marker(copyKey)))?.text()).toBe('unread')
   expect((await rpc({ op: 'move', folder: 'inbox', to: 'inbox', uids: [2] })).status).toBe(400)
 
   // Expunge deletes only what is flagged \Deleted, in R2 too.
   await rpc({ op: 'flags', folder: 'inbox', uids: [2], mode: 'add', flags: ['\\Deleted'] })
   expect((await rpc({ op: 'expunge', folder: 'inbox' })).data.gone).toEqual([2])
   expect(await env.MAIL.head(keyTwo!)).toBe(null)
+  expect(await env.MAIL.head(marker(keyTwo!))).toBe(null)
+  expect(await (await env.MAIL.get(marker(copyKey)))?.text()).toBe('unread')
   expect((await rpc({ op: 'folders', folder: 'inbox' })).data.folders.map((folder: any) => [folder.name, folder.total])).toEqual([['inbox', 2]])
 
   // Append a draft.
@@ -144,4 +166,34 @@ test('gateway API flow', async () => {
   const synced = await rpc({ op: 'snapshot', folder: 'inbox', since: 0 })
   expect(synced.data.folder.total).toBe(1)
   expect(synced.data.changed.map((entry: any) => entry.uid)).toEqual([4])
+})
+
+test('upgrade exports existing unseen rows without replacing newer CLI marks', async () => {
+  const scope = { domain: 'example.com', mailbox: 'legacy' }
+  const stub = env.MAILBOX.get(env.MAILBOX.idFromName('example.com/legacy'))
+  const stamps = Array.from({ length: 52 }, (_, i) => newStamp(Date.now() - i * 1000))
+  for (const [i, stamp] of stamps.entries()) {
+    const key = messageKey({ ...scope, stamp, folder: 'inbox', get: () => '', envelope: {} })
+    await env.MAIL.put(key, 'body')
+    await stub.add({ folder: 'inbox', item: { key, stamp, size: 4 }, flags: i === 2 ? ['\\Seen'] : ['$kept'] })
+  }
+  const prefix = seenPrefix(scope)
+  await env.MAIL.put(prefix + stamps[1], seenBody(false))
+  const first = await stub.snapshot({ scope, folder: 'inbox', since: 0 })
+  expect(first.folder.unseen).toBe(50)
+  expect(first.changed.slice(0, 3).map((row) => row.flags)).toEqual([['$kept'], ['$kept', '\\Seen'], ['\\Seen']])
+  expect(await (await env.MAIL.get(prefix + stamps[0]))?.text()).toBe('unread')
+  expect(await env.MAIL.head(prefix + stamps[2])).toBeNull()
+  // UID 52 is older than the top-50 poll. Import it on the next batch, then mark it read in R2.
+  const oldest = prefix + stamps[51]
+  expect(await env.MAIL.head(oldest)).toBeNull()
+  await stub.folders({ scope, folder: 'inbox' })
+  expect(await (await env.MAIL.get(oldest))?.text()).toBe('unread')
+  await env.MAIL.put(oldest, seenBody(false))
+  const delta = await stub.snapshot({ scope, folder: 'inbox', since: first.folder.highestModseq })
+  expect(delta.changed.map((entry) => entry.uid)).toEqual([52])
+  expect(delta.folder.unseen).toBe(49)
+  await runInDurableObject(stub, (instance) => instance.alarm())
+  const rebuilt = await stub.snapshot({ scope, folder: 'inbox', since: 0 })
+  expect(rebuilt.folder.unseen).toBe(49)
 })

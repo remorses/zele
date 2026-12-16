@@ -37,7 +37,7 @@ export function registerWatchCommands(cli: ZeleCli) {
     )
     .option('--interval [interval]', z.string().describe('Poll interval in seconds (default: 15)'))
     .option('--folder <folder>', z.array(z.string()).describe('Folder to watch (default: inbox). Repeatable: --folder inbox --folder spam'))
-    .option('--filter [filter]', z.string().describe('Provider filter. Google supports from:, to:, subject: and other Gmail operators. Cloudflare supports from:, to:, subject:, deliveredto: and plain words as substrings of indexed fields. See https://support.google.com/mail/answer/7190'))
+    .option('--filter [filter]', z.string().describe('Provider filter. Google supports from:, to:, subject: and other Gmail operators. Cloudflare supports from:, to:, subject:, deliveredto:, is:read, is:unread and plain words in indexed fields. See https://support.google.com/mail/answer/7190'))
     .option('--timeout [timeout]', z.string().describe('Max seconds to wait before exiting with code 1 (default: no timeout). Waiting days is fine, e.g. 259200 = 3 days'))
     .action(async (options, ctx) => {
       const out: Output = createOutput(ctx)

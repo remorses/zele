@@ -42,6 +42,7 @@ import {
   generateAppPassword,
   hashAppSecret,
   parseAppPasswordKey,
+  parseObjectKey,
   type AppPasswordRecord,
 } from './mail-keys.js'
 import { createPkce, waitForOAuthCode, type BrowserAuthOptions, type LoopbackRedirect } from './oauth-callback-server.js'
@@ -62,7 +63,7 @@ const BUCKET_MARKER_KEY = '.zele'
  * Bump only when WORKER_JS changes (domain-worker/ builds it). Setup redeploys older Workers and
  * refuses to downgrade newer ones. Keep ZELE_WORKER_VERSION in domain-worker/wrangler.jsonc the same.
  */
-export const WORKER_VERSION = 7
+export const WORKER_VERSION = 8
 const WORKER_VERSION_BINDING = 'ZELE_WORKER_VERSION'
 const WORKER_COMPATIBILITY_DATE = '2026-11-01'
 
@@ -778,7 +779,7 @@ export async function deleteDomainMail({ cf, accountId, domain }: { cf: Cloudfla
     for (const key of keys) {
       const removed = await cfCall({ action: 'R2 delete', domain, run: () => cf.r2.buckets.objects.delete(key, { account_id: accountId, bucket_name: BUCKET_NAME }) })
       if (removed instanceof Error) return removed
-      deleted++
+      if (parseObjectKey(key)) deleted++
     }
   }
 }

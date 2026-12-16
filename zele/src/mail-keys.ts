@@ -2,6 +2,7 @@
 // (domain-worker/ bundles this file), so both write and read identical R2 keys.
 //
 //   <domain>/<mailbox>/<folder>/<stamp>.<index>      one raw message (.eml)
+//   <domain>/<mailbox>/.seen/<stamp>                explicit read state, independent of folder
 //   .zele-auth/<domain>/<mailbox>/<id>               one app password hash (IMAP/SMTP gateway)
 //
 // No Node, Cloudflare or network imports here: this file runs in Node, Bun and workerd.
@@ -50,8 +51,8 @@ export function decodeMailbox(encoded: string): string | null {
  * key's mailbox segment is derived from it), mf the SMTP MAIL FROM (received: the sender's
  * bounce address, unauthenticated; Sent copies: our From address). Sent copies never have rt.
  */
-export type KeyIndex = { f?: string; t?: string; c?: string; s?: string; r?: string; m?: 1; rt?: string; mf?: string }
-export type KeyEnvelope = { rt?: string; mf?: string }
+export type KeyIndex = { u?: 1; f?: string; t?: string; c?: string; s?: string; r?: string; m?: 1; rt?: string; mf?: string }
+export type KeyEnvelope = { unread?: boolean; rt?: string; mf?: string }
 const INDEX_TEXT_FIELDS = ['f', 't', 'c', 's', 'r', 'rt', 'mf'] as const
 
 /**
@@ -65,6 +66,7 @@ export function encodeKeyIndex({ get, envelope, maxChars }: { get: (name: string
   const clean = (name: string) => (get(name) ?? '').replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, MAX_FIELD_CHARS)
   const address = (value: string | undefined) => (value && value.length <= MAX_ADDRESS_CHARS && !/[\s\u0000-\u001f\u007f]/.test(value) ? value : '')
   const index: Record<string, string | number> = { rt: address(envelope.rt), mf: address(envelope.mf), f: clean('from'), t: clean('to'), c: clean('cc'), s: clean('subject'), r: clean('in-reply-to') }
+  if (envelope.unread) index.u = 1
   if (/multipart\/mixed/i.test(get('content-type') ?? '')) index.m = 1
   const encode = () => {
     const json = JSON.stringify(Object.fromEntries(Object.entries(index).filter(([, value]) => value !== '')))
@@ -119,9 +121,25 @@ export function decodeKeyIndex(encoded: string): KeyIndex {
   for (const [name, value] of Object.entries(parsed)) {
     const field = INDEX_TEXT_FIELDS.find((f) => f === name)
     if (field && typeof value === 'string' && value !== '') index[field] = value
+    if (name === 'u' && value === 1) index.u = 1
     if (name === 'm' && value === 1) index.m = 1
   }
   return index
+}
+
+/** A single PUT replaces the flag. Different lengths let both R2 list APIs read it without a GET. */
+export function seenPrefix({ domain, mailbox }: { domain: string; mailbox: string }) {
+  return `${domain}/${mailbox}/.seen/`
+}
+
+export function seenBody(unread: boolean) {
+  return unread ? 'unread' : 'read'
+}
+
+export function unreadFromSize(size: number | undefined) {
+  if (size === seenBody(true).length) return true
+  if (size === seenBody(false).length) return false
+  return undefined
 }
 
 /** drafts is written only by mail apps through the gateway (IMAP APPEND). */

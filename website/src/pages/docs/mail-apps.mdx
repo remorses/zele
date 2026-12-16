@@ -128,10 +128,10 @@ If you do not want any zele server in the path, you have two choices:
 ## Folders, flags and new mail
 
 - **Folders are fixed:** Inbox, Sent, Drafts, Archive and Trash. A mail app cannot create or rename folders.
-- **Read and star flags** set in a mail app are shared between all your mail apps. The CLI does not show them: it treats every stored message as read.
+- **Read flags** sync with the CLI on each mailbox poll. Stars sync between mail apps only.
 - **Moves are shared.** A message you archive in a mail app shows in `zele mail list --folder archive`. A message you archive with the CLI disappears from the mail app's inbox within an hour.
 - **No push yet.** Mail apps check for new mail on their own timer, usually every 1 to 15 minutes. A manual refresh shows new mail in a few seconds.
-- **Mail that exists when you turn this on** shows as read. Only mail that arrives later shows as unread.
+- **Worker v8** keeps the read state when you enable IMAP. Earlier messages default to read. If you already used IMAP, refresh the mailbox to copy its unread flags to R2, up to 50 per poll.
 
 ## Sending
 

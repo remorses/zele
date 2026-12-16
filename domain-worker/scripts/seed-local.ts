@@ -44,7 +44,7 @@ for (const [i, message] of messages.entries()) {
     'content-type': 'text/plain; charset=utf-8',
   }
   const raw = Object.entries(headers).map(([name, value]) => `${name}: ${value}`).join('\r\n') + '\r\n\r\n' + message.text + '\r\n'
-  const key = messageKey({ domain, mailbox, folder: 'inbox', stamp, get: (name) => headers[name], envelope: { rt: address, mf: 'bounce@example.org' } })
+  const key = messageKey({ domain, mailbox, folder: 'inbox', stamp, get: (name) => headers[name], envelope: { unread: true, rt: address, mf: 'bounce@example.org' } })
   await put({ key, body: raw, contentType: 'message/rfc822' })
 }
 

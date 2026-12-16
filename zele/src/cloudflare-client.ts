@@ -11,9 +11,7 @@
 // A client reads one selected address (one prefix) or the whole domain: one delimited list
 // finds the mailboxes, then each is listed and the results are merged by stamp.
 // R2 can only narrow a list by key prefix. Filters run here, on the key index of each listed
-// object, so a filtered list costs one call per LIST_BATCH scanned messages per mailbox.
-// There is no unread or star state here: every stored message counts as read. Mail apps that use the
-// IMAP gateway keep their flags in the Worker's Durable Object (docs/imap-gateway.md), not in R2.
+// object. The index holds the delivery default; a second list reads explicit flags by stamp.
 // drafts/ holds only what mail apps save; the CLI has no draft commands for custom domains.
 
 import { randomUUID } from 'node:crypto'
@@ -57,6 +55,9 @@ import {
   parseObjectKey,
   parseThreadId,
   rawHeaderGetter,
+  seenBody,
+  seenPrefix,
+  unreadFromSize,
   stampPrefix,
   stampTime,
   type CloudflareFolder,
@@ -114,7 +115,7 @@ const SEND_NOT_READY = 10206
 const SEND_RECIPIENT_SUPPRESSED = 10205
 
 function unsupported(feature: string) {
-  return new UnsupportedError({ feature, accountType: 'cloudflare', hint: 'Custom-domain mailboxes support list, read, send, reply, forward, archive, trash and watch.' })
+  return new UnsupportedError({ feature, accountType: 'cloudflare', hint: 'Custom-domain mailboxes support list, read, read-mark, unread-mark, send, reply, forward, archive, trash and watch.' })
 }
 
 function domainOf(email: string): string {
@@ -144,12 +145,11 @@ function senders(addresses: Array<{ name?: string; address?: string; group?: Arr
     .map((a) => ({ name: a.name || undefined, email: a.address! }))
 }
 
-function labelsFor(folder: CloudflareFolder): string[] {
-  if (folder === 'inbox') return ['INBOX']
-  if (folder === 'sent') return ['SENT']
-  if (folder === 'trash') return ['TRASH']
-  if (folder === 'drafts') return ['DRAFT']
-  return []
+function labelsFor(folder: CloudflareFolder, unread: boolean): string[] {
+  const labels: string[] = []
+  if (folder !== 'archive') labels.push(folder === 'drafts' ? 'DRAFT' : folder.toUpperCase())
+  if (unread) labels.push('UNREAD')
+  return labels
 }
 
 type ListedMessage = { key: string; location: MessageLocation; thread: ThreadListItem }
@@ -217,7 +217,7 @@ export class CloudflareMailClient {
    */
   private async locate({ access, messageId }: { access: CloudflareAccess; messageId: string }) {
     const id = parseThreadId(messageId)
-    if (!id) return new NotFoundError({ resource: `message ${messageId} (custom-domain IDs look like hello:inbox:8204...-1a2b3c4d)` })
+    if (!id || (this.mailbox && id.mailbox !== encodeMailbox(this.mailbox))) return new NotFoundError({ resource: `message ${messageId} (custom-domain IDs look like hello:inbox:8204...-1a2b3c4d)` })
     for (const folder of [id.folder, ...CLOUDFLARE_FOLDERS.filter((f) => f !== id.folder)]) {
       const page = await cfCall({
         action: 'R2 list',
@@ -239,14 +239,14 @@ export class CloudflareMailClient {
       .catch((err: unknown) => cloudflareError({ action: 'R2 read', domain: this.domain, err }))
   }
 
-  private async putObject({ access, key, raw }: { access: CloudflareAccess; key: string; raw: ArrayBuffer | Buffer }) {
+  private async putObject({ access, key, raw, contentType = 'message/rfc822' }: { access: CloudflareAccess; key: string; raw: ArrayBuffer | Buffer; contentType?: string }) {
     const body = raw instanceof ArrayBuffer ? raw : new Uint8Array(raw)
     return cfCall({
       action: 'R2 write',
       domain: this.domain,
       run: () =>
         access.cf.r2.buckets.objects.upload(key, body, { account_id: access.accountId, bucket_name: BUCKET_NAME }, {
-          headers: { 'content-type': 'message/rfc822' },
+          headers: { 'content-type': contentType },
         }),
     })
   }
@@ -262,6 +262,29 @@ export class CloudflareMailClient {
         ? `# The zele-domain-mail Worker for ${this.domain} is v${newest}, this zele needs v${WORKER_VERSION}. See the update command: zele domain status ${this.domain}`
         : `# The zele-domain-mail Worker for ${this.domain} is v${newest}, newer than this zele (v${WORKER_VERSION}). Update zele: npm i -g zele`,
     )
+  }
+
+  /** Read only the stamp range of this message page. Other folders may have flags in that range. */
+  private async readFlags({ access, mailbox, first, last }: { access: CloudflareAccess; mailbox: string; first: string; last: string }) {
+    const prefix = seenPrefix({ domain: this.domain, mailbox })
+    const flags = new Map<string, boolean>()
+    // start_after is exclusive. A shorter prefix includes the first stamp.
+    let startAfter = prefix + first.slice(0, -1)
+    while (true) {
+      const page = first === last
+        ? await this.listPage({ access, prefix: prefix + first, perPage: 1 })
+        : await this.listPage({ access, prefix, startAfter, perPage: MAX_PAGE_SIZE })
+      if (page instanceof Error) return page
+      for (const object of page.objects) {
+        const stamp = object.key?.slice(prefix.length)
+        if (!stamp || !isStamp(stamp)) continue
+        if (stamp > last) return flags
+        const unread = unreadFromSize(Number(object.size))
+        if (unread !== undefined) flags.set(stamp, unread)
+      }
+      if (first === last || !page.more || !page.lastKey || page.lastKey >= prefix + last) return flags
+      startAfter = page.lastKey
+    }
   }
 
   /** List items of one R2 page, newest first, with the full key of each. Objects zele did not write are skipped. */
@@ -281,6 +304,7 @@ export class CloudflareMailClient {
   private async toListItem({ location, index }: { location: MessageLocation; index: string }): Promise<ThreadListItem> {
     const fields = decodeKeyIndex(index)
     const { headers, hasAttachments } = await parseKeyIndex(fields)
+    const unread = fields.u === 1
     return {
       id: formatThreadId(location),
       historyId: null,
@@ -291,8 +315,8 @@ export class CloudflareMailClient {
       cc: senders(headers.cc),
       deliveredTo: fields.rt?.toLowerCase(),
       date: stampTime(location.stamp).toISOString(),
-      labelIds: labelsFor(location.folder),
-      unread: false,
+      labelIds: labelsFor(location.folder, unread),
+      unread,
       starred: false,
       sent: location.folder === 'sent',
       messageCount: 1,
@@ -329,7 +353,11 @@ export class CloudflareMailClient {
       if (page instanceof Error) return page
       if (folder === 'inbox') this.warnIfWorkerOutdated(page.objects)
       const items = await this.toListItems(page.objects)
+      const flags = items.length ? await this.readFlags({ access, mailbox, first: items[0]!.location.stamp, last: items.at(-1)!.location.stamp }) : new Map<string, boolean>()
+      if (flags instanceof Error) return flags
       for (const [i, item] of items.entries()) {
+        item.thread.unread = flags.get(item.location.stamp) ?? item.thread.unread
+        item.thread.labelIds = labelsFor(folder, item.thread.unread)
         lastStamp = item.location.stamp
         if (!matchesQuery(item.thread, terms)) continue
         matches.push(item)
@@ -411,6 +439,10 @@ export class CloudflareMailClient {
   private async loadKey({ access, messageId, key, location }: { access: CloudflareAccess; messageId: string; key: string; location: MessageLocation }) {
     const raw = await this.getObject({ access, key })
     if (raw instanceof Error) return raw
+    const index = decodeKeyIndex(parseObjectKey(key)?.index ?? '')
+    const flags = await this.readFlags({ access, mailbox: location.mailbox, first: location.stamp, last: location.stamp })
+    if (flags instanceof Error) return flags
+    const unread = flags.get(location.stamp) ?? index.u === 1
     const parsed = await errore.tryAsync({
       try: () =>
         parseRawMessage({
@@ -424,15 +456,15 @@ export class CloudflareMailClient {
             snippet: '',
             messageIdHeader: '',
             folder: 'archive',
-            unread: false,
+            unread,
             starred: false,
           },
         }),
       catch: (err) => new ApiError({ reason: `Failed to parse message ${messageId}: ${String(err)}`, cause: err }),
     })
     if (parsed instanceof Error) return parsed
-    const message: ParsedMessage = { ...parsed, snippet: (parsed.textBody ?? '').slice(0, 200).replace(/\s+/g, ' ').trim(), labelIds: labelsFor(location.folder) }
-    return { message, location, index: decodeKeyIndex(parseObjectKey(key)?.index ?? '') }
+    const message: ParsedMessage = { ...parsed, snippet: (parsed.textBody ?? '').slice(0, 200).replace(/\s+/g, ' ').trim(), labelIds: labelsFor(location.folder, unread) }
+    return { message, location, index }
   }
 
   private async getRawBytes({ messageId }: { messageId: string }): Promise<ArrayBuffer | Fail> {
@@ -498,11 +530,25 @@ export class CloudflareMailClient {
     return this.move({ threadId, to: 'inbox' })
   }
 
-  /** Every stored message already counts as read. */
-  async markAsRead(_opts: { threadIds: string[] }): Promise<void> {}
+  private async mark({ threadIds, unread }: { threadIds: string[]; unread: boolean }): Promise<void | Fail> {
+    const access = await this.loadAccess()
+    if (access instanceof Error) return access
+    for (const messageId of new Set(threadIds)) {
+      const found = await this.locate({ access, messageId })
+      if (found instanceof Error) return found
+      const { mailbox, stamp } = found.location
+      const key = seenPrefix({ domain: this.domain, mailbox }) + stamp
+      const result = await this.putObject({ access, key, raw: Buffer.from(seenBody(unread)), contentType: 'text/plain' })
+      if (result instanceof Error) return result
+    }
+  }
 
-  async markAsUnread(_opts: { threadIds: string[] }): Promise<void | UnsupportedError> {
-    return unsupported('Unread state')
+  markAsRead({ threadIds }: { threadIds: string[] }) {
+    return this.mark({ threadIds, unread: false })
+  }
+
+  markAsUnread({ threadIds }: { threadIds: string[] }) {
+    return this.mark({ threadIds, unread: true })
   }
 
   async star(_opts: { threadIds: string[] }): Promise<void | UnsupportedError> {
@@ -553,6 +599,7 @@ export class CloudflareMailClient {
     const box = folder.toLowerCase()
     if (!isCloudflareFolder(box)) throw new ValidationError({ field: '--folder', reason: `custom-domain folders are ${CLOUDFLARE_FOLDERS.join(', ')}` })
     const terms = parseQuery(query)
+    const headerTerms = terms.filter((term) => term.field !== 'is')
     /** Message IDs seen within the overlap window, with their time. newestMs stays null while the folders are empty. */
     const seen = new Map<string, number>()
     const state: { newestMs: number | null } = { newestMs: null }
@@ -612,11 +659,12 @@ export class CloudflareMailClient {
       const fresh = recent.filter((item) => !seen.has(item.thread.id)).reverse()
       remember(recent)
       for (const item of fresh) {
-        if (!matchesQuery(item.thread, terms)) continue
+        if (!matchesQuery(item.thread, headerTerms)) continue
         if (current instanceof Error) break
         const loaded = await this.loadKey({ access: current, messageId: item.thread.id, key: item.key, location: item.location })
         if (loaded instanceof AuthError || loaded instanceof CloudflareAuthError) throw loaded
         if (loaded instanceof Error) continue
+        if (!matchesQuery({ ...item.thread, unread: loaded.message.unread }, terms)) continue
         yield { account: this.account, type: 'new_message', message: loaded.message, threadId: item.thread.id }
       }
     }
@@ -910,7 +958,7 @@ function toThreadResult(message: ParsedMessage): ThreadResult {
       from: message.from,
       date: message.date,
       labelIds: message.labelIds,
-      hasUnread: false,
+      hasUnread: message.unread,
       messageCount: 1,
     },
     raw: {},
@@ -918,11 +966,11 @@ function toThreadResult(message: ParsedMessage): ThreadResult {
 }
 
 const QUERY_FIELDS = ['from', 'to', 'subject', 'deliveredto'] as const
-type QueryTerm = { field: (typeof QUERY_FIELDS)[number] | 'text'; value: string }
+type QueryTerm = { field: (typeof QUERY_FIELDS)[number] | 'text' | 'is'; value: string }
 
 /**
  * Gmail-like subset: from:, to: (To, Cc and the delivered address), subject:, deliveredto:
- * (the delivered address only) and plain words. Values can be quoted. All terms must match,
+ * (the delivered address only), is:read, is:unread and plain words. Values can be quoted. All terms must match,
  * as case-insensitive substrings. Other operators are plain text.
  */
 export function parseQuery(query = ''): QueryTerm[] {
@@ -930,6 +978,10 @@ export function parseQuery(query = ''): QueryTerm[] {
   for (const match of query.matchAll(/(?:(from|to|subject|deliveredto):)?(?:"([^"]*)"|(\S+))/gi)) {
     const value = (match[2] ?? match[3] ?? '').trim().toLowerCase()
     if (!value) continue
+    if (!match[1] && match[3] && (value === 'is:unread' || value === 'is:read')) {
+      terms.push({ field: 'is', value: value.slice(3) })
+      continue
+    }
     const field = QUERY_FIELDS.find((f) => f === match[1]?.toLowerCase()) ?? 'text'
     terms.push({ field, value })
   }
@@ -945,5 +997,8 @@ export function matchesQuery(thread: ThreadListItem, terms: QueryTerm[]): boolea
     deliveredto: [thread.deliveredTo ?? ''],
   }
   const text = [...fields.subject, ...fields.from, ...fields.to]
-  return terms.every((term) => (term.field === 'text' ? text : fields[term.field]).some((value) => value.toLowerCase().includes(term.value)))
+  return terms.every((term) => {
+    if (term.field === 'is') return thread.unread === (term.value === 'unread')
+    return (term.field === 'text' ? text : fields[term.field]).some((value) => value.toLowerCase().includes(term.value))
+  })
 }
