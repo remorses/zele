@@ -59,7 +59,7 @@ test('gateway API flow', async () => {
   expect((await worker.fetch(new Request('https://x/rpc', { method: 'POST', headers: basic('short'), body: '{"op":"folders"}' }))).status).toBe(401)
   const spaced = await worker.fetch(new Request('https://x/rpc', { method: 'POST', headers: basic(generated.password.toUpperCase().replaceAll('-', ' ')), body: '{"op":"folders"}' }))
   expect(spaced.status).toBe(200)
-  expect(spaced.headers.get('x-zele-worker')).toBe('8')
+  expect(spaced.headers.get('x-zele-worker')).toBe('9')
 
   // New deliveries stay unread even before the first IMAP sync.
   const first = await rpc({ op: 'folders' })
@@ -159,7 +159,12 @@ test('gateway API flow', async () => {
 
   // A change behind the index (the CLI deleting through R2) is found by the next full sync.
   const stub = env.MAILBOX.get(env.MAILBOX.idFromName(`${scope.domain}/${scope.mailbox}`))
+  // A stale UID must not erase the CLI move's read marker, even before archive discovery.
+  await env.MAIL.put(keyThree!.replace('/inbox/', '/archive/'), 'moved')
   await env.MAIL.delete(keyThree!)
+  await rpc({ op: 'flags', folder: 'inbox', uids: [3], mode: 'add', flags: ['\\Deleted'] })
+  expect((await rpc({ op: 'expunge', folder: 'inbox' })).data.gone).toEqual([3])
+  expect(await (await env.MAIL.get(third))?.text()).toBe('read')
   await runInDurableObject(stub, (_instance, state) => {
     state.storage.sql.exec('UPDATE Folder SET syncedAt = 1')
   })
@@ -196,4 +201,36 @@ test('upgrade exports existing unseen rows without replacing newer CLI marks', a
   await runInDurableObject(stub, (instance) => instance.alarm())
   const rebuilt = await stub.snapshot({ scope, folder: 'inbox', since: 0 })
   expect(rebuilt.folder.unseen).toBe(49)
+})
+
+test('polls rotate through older marks and moves keep STORE changes made after locate', async () => {
+  const scope = { domain: 'example.com', mailbox: 'rotation' }
+  const stub = env.MAILBOX.get(env.MAILBOX.idFromName('example.com/rotation'))
+  const now = Date.now()
+  const stamp = newStamp(now)
+  const key = messageKey({ ...scope, stamp, folder: 'inbox', get: () => '', envelope: { unread: true } })
+  await env.MAIL.put(key, 'body')
+  const baseline = await stub.snapshot({ scope, folder: 'inbox', since: 0 })
+  expect(baseline.folder.unseen).toBe(1)
+  const prefix = seenPrefix(scope)
+  for (let i = 0; i < 250; i += 50) {
+    await Promise.all(Array.from({ length: 50 }, (_, j) => env.MAIL.put(prefix + newStamp(now + i + j + 1), 'read')))
+  }
+  await env.MAIL.put(prefix + stamp, 'read')
+  const poll = () => stub.snapshot({ scope, folder: 'inbox', since: baseline.folder.highestModseq })
+  expect((await poll()).folder.unseen).toBe(1)
+  expect((await poll()).folder.unseen).toBe(0)
+  const [located] = await stub.locate({ folder: 'inbox', uids: [1] })
+  await Promise.all([
+    poll(),
+    stub.flags({ scope, folder: 'inbox', uids: [1], mode: 'remove', flags: ['\\Seen'] }),
+  ])
+  const target = key.replace('/inbox/', '/archive/')
+  await env.MAIL.put(target, 'body')
+  await env.MAIL.delete(key)
+  await stub.transfer({ scope, folder: 'inbox', to: 'archive', copy: false, items: [
+    { uid: 1, item: { key: target, stamp, size: 4 }, flags: located!.flags },
+  ] })
+  const [moved] = await stub.locate({ folder: 'archive', uids: [1] })
+  expect(moved!.flags).not.toContain('\\Seen')
 })

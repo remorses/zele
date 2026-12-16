@@ -263,7 +263,9 @@ export class CloudflareMailClient {
   }
 
   /** Read only the stamp range of this message page. Other folders may have flags in that range. */
-  private async readFlags({ access, mailbox, first, last }: { access: CloudflareAccess; mailbox: string; first: string; last: string }) {
+  private async readFlags({ access, mailbox, stamps }: { access: CloudflareAccess; mailbox: string; stamps: string[] }) {
+    const first = stamps[0]!
+    const last = stamps.at(-1)!
     const prefix = seenPrefix({ domain: this.domain, mailbox })
     const flags = new Map<string, boolean>()
     // start_after is exclusive. A shorter prefix includes the first stamp.
@@ -281,7 +283,11 @@ export class CloudflareMailClient {
         if (unread !== undefined) flags.set(stamp, unread)
       }
       if (first === last || !page.more || !page.lastKey || page.lastKey >= prefix + last) return flags
-      startAfter = page.lastKey
+      // Skip gaps filled with other folders' marks. Resume at the next requested stamp.
+      const next = stamps.find((stamp) => prefix + stamp > page.lastKey!)
+      if (!next) return flags
+      const resume = prefix + next.slice(0, -1)
+      startAfter = resume > page.lastKey ? resume : page.lastKey
     }
   }
 
@@ -344,13 +350,15 @@ export class CloudflareMailClient {
     const matches: ListedMessage[] = []
     let startAfter = after ? `${prefix}${after}.${AFTER_INDEX}` : undefined
     let lastStamp: string | null = null
+    const headers = terms.filter((term) => term.field !== 'is')
     let scanned = 0
     while (true) {
       const perPage = terms.length > 0 ? LIST_BATCH : Math.min(maxResults - matches.length, MAX_PAGE_SIZE)
       const page = await this.listPage({ access, prefix, startAfter, perPage })
       if (page instanceof Error) return page
       const items = await this.toListItems(page.objects)
-      const flags = items.length ? await this.readFlags({ access, mailbox, first: items[0]!.location.stamp, last: items.at(-1)!.location.stamp }) : new Map<string, boolean>()
+      const stamps = items.filter((item) => matchesQuery(item.thread, headers)).map((item) => item.location.stamp)
+      const flags = stamps.length ? await this.readFlags({ access, mailbox, stamps }) : new Map<string, boolean>()
       if (flags instanceof Error) return flags
       for (const [i, item] of items.entries()) {
         item.thread.unread = flags.get(item.location.stamp) ?? item.thread.unread
@@ -437,7 +445,7 @@ export class CloudflareMailClient {
     const raw = await this.getObject({ access, key })
     if (raw instanceof Error) return raw
     const index = decodeKeyIndex(parseObjectKey(key)?.index ?? '')
-    const flags = await this.readFlags({ access, mailbox: location.mailbox, first: location.stamp, last: location.stamp })
+    const flags = await this.readFlags({ access, mailbox: location.mailbox, stamps: [location.stamp] })
     if (flags instanceof Error) return flags
     const unread = flags.get(location.stamp) ?? index.u === 1
     const parsed = await errore.tryAsync({

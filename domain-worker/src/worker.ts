@@ -188,7 +188,7 @@ async function rpc({ request, env, session }: { request: Request; env: Env; sess
     const mode = body.mode
     if (!uids || !flags || (mode !== 'add' && mode !== 'remove' && mode !== 'replace')) return bad(`flags needs uids (1 to ${MAX_UIDS}), mode add|remove|replace and a flags list`)
     // Each Seen write needs an R2 PUT. Bound subrequests per Durable Object invocation.
-    const batchSize = 250
+    const batchSize = mode === 'replace' || flags.some((flag) => normalizeFlag(flag) === FLAG_SEEN) ? 250 : MAX_UIDS
     let updated = await stub.flags({ scope, folder, uids: uids.slice(0, batchSize), mode, flags })
     for (let i = batchSize; i < uids.length; i += batchSize) {
       updated = await stub.flags({ scope, folder, uids: uids.slice(i, i + batchSize), mode, flags })
@@ -213,7 +213,12 @@ async function rpc({ request, env, session }: { request: Request; env: Env; sess
     const doomed = await stub.locateDeleted({ folder, uids, limit: MAX_EXPUNGE_UIDS })
     if (doomed.length > 0) {
       await env.MAIL.delete(doomed.map((row) => row.key))
-      await env.MAIL.delete(doomed.map((row) => seenPrefix(scope) + row.stamp))
+      // Keep each cleanup below the R2 subrequest limit, including requests from older gateways.
+      const batchSize = 100
+      for (let i = 0; i < doomed.length; i += batchSize) {
+        const keys = doomed.slice(i, i + batchSize).map((row) => row.key)
+        await stub.cleanupMarks({ scope, folder, keys })
+      }
     }
     return json({ gone: await stub.remove({ folder, uids: doomed.map((row) => row.uid) }) })
   }
@@ -246,7 +251,7 @@ async function move({ env, session, folder, to, uids, copy }: { env: Env; sessio
     if (!copy) await env.MAIL.delete(row.key)
     items.push({ uid: row.uid, item: { stamp, key, size: object.size }, flags })
   }
-  return stub.transfer({ folder, to, items, copy })
+  return stub.transfer({ scope, folder, to, items, copy })
 }
 
 // ── Message bytes ──

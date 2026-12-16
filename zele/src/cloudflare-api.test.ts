@@ -34,7 +34,7 @@ test('Worker key and CLI key index agree, and decode to the list and envelope fi
   expect(put!.options).toMatchInlineSnapshot(`
     {
       "customMetadata": {
-        "v": "8",
+        "v": "9",
       },
       "httpMetadata": {
         "contentType": "message/rfc822",

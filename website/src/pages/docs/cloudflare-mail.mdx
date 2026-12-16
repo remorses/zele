@@ -139,7 +139,7 @@ zele mail watch --account hello@example.com --filter invoice --timeout 600
 | `invoice`                       | any of the above                               |
 | `is:unread`, `is:read`          | current read flag                              |
 
-**New deliveries start unread with Worker v8.** Run `zele domain setup example.com` after updating zele. Include `--receive-only` for a receive-only domain. Earlier deliveries and CLI Sent copies default to read. The upgrade keeps message bytes and IDs. If you already use IMAP, refresh the mailbox in your mail app. Each poll imports up to 50 existing unread flags. An explicit CLI mark takes priority during import.
+**New deliveries start unread from Worker v8 onward. Install v9 for IMAP sync fixes.** Run `zele domain setup example.com` after updating zele. Include `--receive-only` for a receive-only domain. Earlier deliveries and CLI Sent copies default to read. The upgrade keeps message bytes and IDs. If you already use IMAP, refresh the mailbox in your mail app. Each poll imports up to 50 existing unread flags. An explicit CLI mark takes priority during import.
 
 ```bash
 zele mail search 'is:unread from:ann' --account hello@example.com
@@ -157,7 +157,7 @@ There is no body search, date, or Boolean operator support. Other operators coun
 | `--account alice@example.com` | 1 (unfiltered) or up to 10 (filtered), only under `example.com/alice/` |
 | `--account example.com`       | 1 to find the mailboxes, then the above for each mailbox               |
 
-Each nonempty message batch also needs a flag listing. Flags span folders, so a range with more than 1,000 marks can need extra calls.
+Batches with matching headers also need a flag listing. If a page contains marks from other folders, zele skips ahead to the next matching message. Sending a reply leaves its read flag unchanged.
 
 A domain-wide page merges the mailboxes by time. Its token is a timestamp, so the next page resumes every mailbox at the same point. `deliveredto:` skips mailboxes that cannot match before listing them.
 

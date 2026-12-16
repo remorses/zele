@@ -174,12 +174,15 @@ test('flag pagination spans other folders without leaking marks across mailboxes
   storeInbound(r2, { subject: 'Newer', at: at + 2000 })
   const client = r2.client()
   // An older inbox message can have thousands of marks from other folders ahead of it.
-  for (let i = 1; i <= 1000; i++) {
+  for (let i = 1; i <= 1900; i++) {
     r2.objects.set(`${DOMAIN}/hello/.seen/${newStamp(at + i)}`, { body: Buffer.from('read') })
   }
   expect(await client.markAsUnread({ threadIds: ['hello:inbox:' + stamp] })).toBeUndefined()
   expect(await listAll(client, { query: 'is:unread', maxResults: 10 })).toEqual([['is:unread']])
   expect(await listAll(client, { query: 'is:read', maxResults: 10 })).toEqual([['Newer', 'Other mailbox']])
+  r2.lists.length = 0
+  expect(await listAll(client, { query: 'subject:missing', maxResults: 10 })).toEqual([[]])
+  expect(r2.lists.filter((page) => page.prefix?.includes('/.seen/'))).toHaveLength(0)
   expect(await listAll(client, { query: 'is:read is:unread', maxResults: 10 })).toEqual([[]])
   expect(await client.markAsRead({ threadIds: ['hello:inbox:' + stamp] })).toBeUndefined()
   expect(await listAll(client, { query: '"is:unread"', maxResults: 10 })).toEqual([['is:unread']])
@@ -452,7 +455,7 @@ test('filtered list reads fixed batches and pages without skipping matches', asy
     {
       "end": null,
       "first": 25,
-      "firstCalls": 20,
+      "firstCalls": 18,
       "second": 5,
       "secondCalls": 2,
     }
@@ -469,7 +472,7 @@ test('a filtered page with no match still returns a token to the rest of the fol
   if (second instanceof Error) throw second
   expect({ first: first.threads.length, hasToken: first.nextPageToken !== null, second: second.threads.map((t) => t.subject), calls: r2.lists.length }).toMatchInlineSnapshot(`
     {
-      "calls": 22,
+      "calls": 12,
       "first": 0,
       "hasToken": true,
       "second": [

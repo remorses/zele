@@ -63,7 +63,7 @@ const BUCKET_MARKER_KEY = '.zele'
  * Bump only when WORKER_JS changes (domain-worker/ builds it). Setup redeploys older Workers and
  * refuses to downgrade newer ones. Keep ZELE_WORKER_VERSION in domain-worker/wrangler.jsonc the same.
  */
-export const WORKER_VERSION = 8
+export const WORKER_VERSION = 9
 const WORKER_VERSION_BINDING = 'ZELE_WORKER_VERSION'
 
 /** Hint when this zele has a newer Worker than the one saved for the domain. No Cloudflare request. */

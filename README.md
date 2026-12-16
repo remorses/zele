@@ -217,7 +217,7 @@ zele mail read-mark <thread-id> --account hello@example.com
 zele mail unread-mark <thread-id> --account hello@example.com
 ```
 
-**Upgrading?** Update zele on each machine. Run `zele domain setup example.com` to install Worker v8. Keep `--receive-only` if you used it before. Older deliveries and CLI Sent copies default to read. If you already use IMAP, open your mail app to sync existing unread flags. Large mailboxes can take several polls.
+**Upgrading?** Update zele on each machine. Run `zele domain setup example.com` to install Worker v9. Keep `--receive-only` if you used it before. Older deliveries and CLI Sent copies default to read. If you already use IMAP, open your mail app to sync existing unread flags. Large mailboxes can take several polls. Sending a reply leaves the read flag unchanged.
 
 The CLI also supports send, reply, forward, archive, trash, attachments, and watch. Stars and drafts require a mail app. Read the [Cloudflare mail guide](./website/src/pages/docs/cloudflare-mail.mdx) for data flow, permissions, search limits, and removal details.
 
