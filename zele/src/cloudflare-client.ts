@@ -37,7 +37,6 @@ import type { AccountId } from './auth.js'
 import {
   BUCKET_NAME,
   CLOUDFLARE_FOLDERS,
-  WORKER_VERSION,
   isCloudflareFolder,
   isStamp,
   cfCall,
@@ -45,6 +44,7 @@ import {
   cloudflareErrorCodes,
   cloudflareStatus,
   decodeKeyIndex,
+  workerUpdateHint,
   decodeMailbox,
   encodeMailbox,
   folderPrefix,
@@ -73,6 +73,7 @@ export interface CloudflareAccess {
   cf: Cloudflare
   accountId: string
   domain: string
+  workerVersion?: number
 }
 
 export interface CloudflareSentMessage {
@@ -251,17 +252,14 @@ export class CloudflareMailClient {
     })
   }
 
-  private warnIfWorkerOutdated(items: ObjectListResponse[]) {
-    if (this.warnedOutdated) return
-    const versions = items.map((i) => Number(i.custom_metadata?.v ?? 0)).filter((v) => v > 0)
-    const newest = Math.max(0, ...versions)
-    if (newest === 0 || newest === WORKER_VERSION) return
+  /** Loads access and warns once per client when the Worker saved for the domain is older than this zele. */
+  private async access() {
+    const access = await this.loadAccess()
+    if (access instanceof Error || this.warnedOutdated) return access
     this.warnedOutdated = true
-    console.warn(
-      newest < WORKER_VERSION
-        ? `# The zele-domain-mail Worker for ${this.domain} is v${newest}, this zele needs v${WORKER_VERSION}. See the update command: zele domain status ${this.domain}`
-        : `# The zele-domain-mail Worker for ${this.domain} is v${newest}, newer than this zele (v${WORKER_VERSION}). Update zele: npm i -g zele`,
-    )
+    const hint = workerUpdateHint({ domain: this.domain, workerVersion: access.workerVersion })
+    if (hint) console.warn(`# ${hint}`)
+    return access
   }
 
   /** Read only the stamp range of this message page. Other folders may have flags in that range. */
@@ -351,7 +349,6 @@ export class CloudflareMailClient {
       const perPage = terms.length > 0 ? LIST_BATCH : Math.min(maxResults - matches.length, MAX_PAGE_SIZE)
       const page = await this.listPage({ access, prefix, startAfter, perPage })
       if (page instanceof Error) return page
-      if (folder === 'inbox') this.warnIfWorkerOutdated(page.objects)
       const items = await this.toListItems(page.objects)
       const flags = items.length ? await this.readFlags({ access, mailbox, first: items[0]!.location.stamp, last: items.at(-1)!.location.stamp }) : new Map<string, boolean>()
       if (flags instanceof Error) return flags
@@ -393,7 +390,7 @@ export class CloudflareMailClient {
     const box = folder.toLowerCase()
     if (!isCloudflareFolder(box)) return { threads: [], rawThreads: [], nextPageToken: null }
     if (pageToken && !isStamp(pageToken)) return new ValidationError({ field: '--page', reason: `${pageToken} is not a custom-domain page token` })
-    const access = await this.loadAccess()
+    const access = await this.access()
     if (access instanceof Error) return access
     const mailboxes = await this.mailboxes(access)
     if (mailboxes instanceof Error) return mailboxes
@@ -429,7 +426,7 @@ export class CloudflareMailClient {
 
   /** Downloads and parses one message. Also returns its location and key index. */
   private async load({ messageId }: { messageId: string }) {
-    const access = await this.loadAccess()
+    const access = await this.access()
     if (access instanceof Error) return access
     const found = await this.locate({ access, messageId })
     if (found instanceof Error) return found
@@ -468,7 +465,7 @@ export class CloudflareMailClient {
   }
 
   private async getRawBytes({ messageId }: { messageId: string }): Promise<ArrayBuffer | Fail> {
-    const access = await this.loadAccess()
+    const access = await this.access()
     if (access instanceof Error) return access
     const found = await this.locate({ access, messageId })
     if (found instanceof Error) return found
@@ -497,7 +494,7 @@ export class CloudflareMailClient {
   // ── Folders: a move is copy + delete. Mailbox, stamp and key index stay, only the folder changes ──
 
   private async move({ threadId, to }: { threadId: string; to: CloudflareFolder }): Promise<void | Fail> {
-    const access = await this.loadAccess()
+    const access = await this.access()
     if (access instanceof Error) return access
     const found = await this.locate({ access, messageId: threadId })
     if (found instanceof Error) return found
@@ -531,7 +528,7 @@ export class CloudflareMailClient {
   }
 
   private async mark({ threadIds, unread }: { threadIds: string[]; unread: boolean }): Promise<void | Fail> {
-    const access = await this.loadAccess()
+    const access = await this.access()
     if (access instanceof Error) return access
     for (const messageId of new Set(threadIds)) {
       const found = await this.locate({ access, messageId })
@@ -639,7 +636,7 @@ export class CloudflareMailClient {
       if (newestMs !== null) for (const [id, ms] of seen) if (ms < newestMs - WATCH_OVERLAP_MS) seen.delete(id)
     }
 
-    const access = await this.loadAccess()
+    const access = await this.access()
     if (access instanceof Error) throw access
     const seed = await scan({ access, cutoff: null })
     if (seed instanceof Error) throw seed
@@ -647,7 +644,7 @@ export class CloudflareMailClient {
     while (!signal?.aborted) {
       await abortableSleep(intervalMs, signal)
       if (signal?.aborted) return
-      const current = await this.loadAccess()
+      const current = await this.access()
       // Folders that were empty so far have only new messages.
       const cutoff = state.newestMs === null ? -Infinity : state.newestMs - WATCH_OVERLAP_MS
       const recent = current instanceof Error ? current : await scan({ access: current, cutoff })
@@ -705,7 +702,7 @@ export class CloudflareMailClient {
     }
     const mailbox = encodeMailbox(identity)
     if (mailbox === null) return new ValidationError({ field: '--account', reason: `${identity} is not a valid mailbox address` })
-    const access = await this.loadAccess()
+    const access = await this.access()
     if (access instanceof Error) return access
 
     const format = (list?: Recipient[]) => (list && list.length > 0 ? list.map((r) => (r.name ? `"${r.name}" <${r.email}>` : r.email)).join(', ') : undefined)

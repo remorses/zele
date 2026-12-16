@@ -65,6 +65,13 @@ const BUCKET_MARKER_KEY = '.zele'
  */
 export const WORKER_VERSION = 8
 const WORKER_VERSION_BINDING = 'ZELE_WORKER_VERSION'
+
+/** Hint when this zele has a newer Worker than the one saved for the domain. No Cloudflare request. */
+export function workerUpdateHint({ domain, workerVersion }: { domain: string; workerVersion?: number }): string | null {
+  if (workerVersion !== undefined && workerVersion >= WORKER_VERSION) return null
+  const saved = workerVersion === undefined ? 'older' : `v${workerVersion}`
+  return `The ${WORKER_NAME} Worker for ${domain} is ${saved}, this zele has v${WORKER_VERSION}. Update it: zele domain setup ${domain}`
+}
 const WORKER_COMPATIBILITY_DATE = '2026-11-01'
 
 /** Where mail apps connect. One gateway for every domain; it holds no mail. */
@@ -127,6 +134,8 @@ export interface CloudflareAccountTokens extends CloudflareTokens {
   zoneId: string
   /** The zone apex, e.g. example.com for mail.example.com. Missing in rows saved before it existed. */
   zoneName?: string
+  /** WORKER_VERSION of the zele that last deployed or checked the Worker from this machine. */
+  workerVersion?: number
 }
 
 export function tokensExpired(tokens: CloudflareTokens): boolean {

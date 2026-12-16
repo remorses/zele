@@ -24,6 +24,7 @@ import {
   removeCloudflareAccount,
   saveCloudflareAccount,
   saveDomainSetup,
+  saveWorkerVersion,
 } from '../auth.js'
 import {
   BUCKET_NAME,
@@ -164,6 +165,8 @@ async function setupDomain({ out, ctx, domain, address, mode, receiveOnly, saved
   out.hint(`Deploying Worker ${WORKER_NAME}...`)
   const worker = await ensureWorker({ cf, accountId: zone.accountId, domain })
   if (worker instanceof Error) return worker
+  const savedVersion = await saveWorkerVersion(address)
+  if (savedVersion instanceof Error) return savedVersion
 
   out.hint('Setting up Email Sending...')
   const sending = receiveOnly ? 'skipped' : await ensureSending({ cf, zoneId: zone.zoneId, domain })
@@ -197,7 +200,7 @@ async function domainAccess(out: Output, domain: string) {
   if (!account) out.fail(new Error(`${domain} is not set up on this machine. Run: zele domain setup ${domain}`))
   const tokens = await freshCloudflareTokens(account.email)
   if (tokens instanceof Error) out.fail(tokens)
-  return { domain, tokens, cf: await createCloudflare({ accessToken: tokens.accessToken }) }
+  return { domain, email: account.email, tokens, cf: await createCloudflare({ accessToken: tokens.accessToken }) }
 }
 
 /** What a person types into a mail app. password is null when it was shown before and is not stored. */
@@ -340,6 +343,11 @@ export function registerDomainCommands(cli: ZeleCli) {
         // Setup reruns keep the routing mode, but onboard Email Sending unless --receive-only.
         const setup = `zele domain setup ${account.tokens.domain}`
         const receiveOnly = !broken && status.sending.startsWith('off')
+        // Another machine may have updated the Worker: remember the live version so mail commands stop warning.
+        if (status.worker.includes('up to date')) {
+          const saved = await saveWorkerVersion(account.email)
+          if (saved instanceof Error) out.hint(saved.message)
+        }
         if (status.worker !== 'missing' && !status.worker.includes('up to date')) out.hint(`Update the Worker: ${setup}${receiveOnly ? ' --receive-only' : ''}`)
         if (broken) out.hint(`Repair: ${setup}`)
         if (receiveOnly) out.hint(`Sending is off. Turn it on with: ${setup}`)
@@ -415,13 +423,15 @@ export function registerDomainCommands(cli: ZeleCli) {
     .example('zele domain imap enable hello@example.com --name iphone')
     .action(async (addressArg, options, ctx) => {
       const out: Output = createOutput(ctx)
-      const { address, domain, tokens, cf } = await mailboxAccess(out, addressArg)
+      const { address, domain, email, tokens, cf } = await mailboxAccess(out, addressArg)
       out.hint(`Mail apps will connect to the zele gateway (${GATEWAY_HOST}). It forwards IMAP and SMTP to your Worker and stores nothing.`)
       out.hint('Your mail and the app password pass through the gateway in memory. Mail stays in your Cloudflare account.')
 
       out.hint(`Updating Worker ${WORKER_NAME}...`)
       const worker = await ensureWorker({ cf, accountId: tokens.accountId, domain, imap: true })
       if (worker instanceof Error) out.fail(worker)
+      const savedVersion = await saveWorkerVersion(email)
+      if (savedVersion instanceof Error) out.hint(savedVersion.message)
       out.hint(`Connecting ${workerHostname(domain)} to the Worker...`)
       const gateway = await ensureGatewayDomain({ cf, accountId: tokens.accountId, zoneId: tokens.zoneId, domain })
       if (gateway instanceof Error) out.fail(gateway)
