@@ -587,6 +587,25 @@ function sendsToWorker(actions: RoutingAction[] | undefined): boolean {
   return (actions ?? []).some((a) => a.type === 'worker' && (a.value ?? []).includes(WORKER_NAME))
 }
 
+/**
+ * How to move a rule that sends mail elsewhere to zele by hand. Setup never takes it over:
+ * an old Worker can do more than forward (webhooks, auto-replies), which would silently stop.
+ */
+export function takeoverHint({ zoneName, domain, rule, actions }: { zoneName: string; domain: string; rule: string; actions: RoutingAction[] | undefined }): string {
+  const workers = (actions ?? []).filter((a) => a.type === 'worker').flatMap((a) => a.value ?? [])
+  const forwards = (actions ?? []).filter((a) => a.type === 'forward').flatMap((a) => a.value ?? [])
+  const target = workers.length > 0 ? `the Worker ${workers.join(', ')}` : forwards.length > 0 ? forwards.join(', ') : 'another destination'
+  // Forward targets become --forward, so those inboxes keep getting every mail.
+  const forwardFlags = forwards.map((f) => ` --forward ${f}`).join('')
+  const steps = [
+    `It sends mail to ${target}.`,
+    `To move it to zele: in the Cloudflare dashboard open ${zoneName} > Email > Email Routing > Routing rules, edit ${rule}, set the action to "Send to a Worker" > ${WORKER_NAME}, save, then run: zele domain setup ${domain}${forwardFlags}.`,
+    'Edit the rule instead of deleting it, so no mail bounces in between.',
+  ]
+  if (workers.length > 0) steps.push(`Check first that ${workers.join(', ')} does nothing else you need, like webhooks or auto-replies; it stops getting this mail. To undo, set the action back to it.`)
+  return steps.join(' ')
+}
+
 function matchesAddress(matchers: RoutingMatcher[] | undefined, address: string): boolean {
   return (matchers ?? []).some((m) => m.type === 'literal' && m.value?.toLowerCase() === address)
 }
@@ -667,7 +686,7 @@ export async function ensureRouting({ cf, zoneId, zoneName, domain, mode: reques
     if (usedElsewhere) {
       return new CloudflareConflictError({
         resource: `The Email Routing catch-all of ${domain}`,
-        hint: `It already sends mail elsewhere. Run: zele domain setup ${domain} --no-catch-all, or change the catch-all rule in the Cloudflare dashboard.`,
+        hint: `${takeoverHint({ zoneName, domain, rule: 'the catch-all rule', actions: current.actions })} Or keep it and route only one address to zele: zele domain setup ${domain} --no-catch-all --address <name>.`,
       })
     }
     const updated = await cfCall({
@@ -683,7 +702,10 @@ export async function ensureRouting({ cf, zoneId, zoneName, domain, mode: reques
   const forAddress = rules.filter((r) => matchesAddress(r.matchers, address))
   const foreign = forAddress.find((r) => r.enabled && !sendsToWorker(r.actions))
   if (foreign) {
-    return new CloudflareConflictError({ resource: `An Email Routing rule for ${address}`, hint: 'It sends mail elsewhere. Pick another --address, or delete that rule in the Cloudflare dashboard.' })
+    return new CloudflareConflictError({
+      resource: `An Email Routing rule for ${address}`,
+      hint: `${takeoverHint({ zoneName, domain, rule: `the rule for ${address}`, actions: foreign.actions })} Or pick another --address.`,
+    })
   }
   const ours = forAddress.find((r) => sendsToWorker(r.actions))
   const ruleResult: StepResult | CloudflareApiError | CloudflareAuthError = await (async () => {
