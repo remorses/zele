@@ -46,9 +46,10 @@
   },
   "dependencies": {
     "@clack/prompts": "^1.2.0",
-    "@goke/mcp": "^0.2.0",
+    "@goke/mcp": "^0.3.0",
     "@googleapis/calendar": "^20.2.0",
     "@googleapis/gmail": "^22.0.1",
+    "@modelcontextprotocol/server": "^2.6.0",
     "@opentui/core": "^0.2.12",
     "@opentui/react": "^0.2.12",
     "@termcast/utils": "^2.2.8",
@@ -69,6 +70,7 @@
     "postal-mime": "^4.0.4",
     "react": "^19.2.4",
     "remark": "^15.0.1",
+    "string-dedent": "^3.0.2",
     "termcast": "^1.8.0",
     "ts-ics": "^2.4.0",
     "tsdav": "^2.1.7",
@@ -84,6 +86,7 @@
     }
   ],
   "devDependencies": {
+    "@modelcontextprotocol/client": "^2.6.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@types/email-addresses": "^3.0.0",
     "@types/js-yaml": "^4.0.9",

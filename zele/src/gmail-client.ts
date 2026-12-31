@@ -13,7 +13,7 @@ import { GaxiosError, type OAuth2Client } from 'googleapis-common'
 import { createMimeMessage } from 'mimetext'
 import { parseFrom, parseAddressList, resolveReplyRecipients, replySubject, threadAnchor, checkThreadLatestSeen, type SentInThread, type ThreadReplyEnvelope } from './email-utils.js'
 import * as errore from 'errore'
-import { withRetry, mapConcurrent, isTruthy, AuthError, MissingScopeError, isAuthLikeError, isBackendError, ApiError, SendUncertainError, NotFoundError, EmptyThreadError, MissingDataError, ValidationError, abortableSleep, SelfRecipientError, AmbiguousRecipientError, UnseenLatestError } from './api-utils.js'
+import { withRetry, mapConcurrent, isTruthy, AuthError, MissingScopeError, isAuthLikeError, isBackendError, ApiError, SendUncertainError, NotFoundError, EmptyThreadError, MissingDataError, ValidationError, isNotFoundError, SelfRecipientError, AmbiguousRecipientError, UnseenLatestError } from './api-utils.js'
 import { renderEmailBody } from './output.js'
 import * as orm from 'drizzle-orm'
 import { getDb, schema } from './db.js'
@@ -124,14 +124,34 @@ export interface ThreadResult {
 }
 
 // ---------------------------------------------------------------------------
-// Watch event type
+// Arrivals: new mail after a provider position (mail watch, MCP events)
 // ---------------------------------------------------------------------------
 
-export interface WatchEvent {
-  account: AccountId
-  type: 'new_message'
+export interface Arrival {
   message: ParsedMessage
   threadId: string
+  /** Custom-domain mail only: the address of the mailbox that received it. */
+  address?: string
+}
+
+/**
+ * New mail of one folder after `position`, oldest first. Every client encodes its own position
+ * (Gmail history id, IMAP UIDVALIDITY and UID, custom-domain stamps, zele.sh ULID); a null position
+ * returns the current one and no mail. `gap` means mail after the old position can no longer be read.
+ */
+export interface ArrivalPage {
+  arrivals: Arrival[]
+  position: string
+  gap: boolean
+  hasMore: boolean
+}
+
+export interface ListArrivalsOptions {
+  folder: string
+  position: string | null
+  query?: string
+  /** Most new messages read (before the query filter); the rest wait for the next call. */
+  limit: number
 }
 
 // ---------------------------------------------------------------------------
@@ -2286,117 +2306,70 @@ export class GmailClient {
   }
 
   // =========================================================================
-  // Watch: async generator for inbox polling via History API
+  // Arrivals: new messages after a history id (mail watch, MCP events)
   // =========================================================================
 
   /**
-   * Poll for new messages using the Gmail History API.
-   * Yields WatchEvent objects as new messages arrive.
-   * Handles history seeding, expiry re-seeding, and client-side query filtering.
-   * Only messages added after the call starts are yielded.
+   * Messages added to a folder after the history id `position`, oldest first. The position is
+   * the id of the last history record read, so a page cut by `limit` resumes inside the history.
+   * Gmail keeps history about a week: an older position returns `gap` and the live history id.
+   * The History API has no search, so the query runs here on message metadata.
    */
-  async *watchInbox({
-    folder = 'inbox',
-    intervalMs = 15_000,
-    query,
-    signal,
-  }: {
-    folder?: string
-    intervalMs?: number
-    query?: string
-    signal?: AbortSignal
-  } = {}): AsyncGenerator<WatchEvent> {
-    if (!this.account) throw new MissingDataError({ what: 'authenticated account', resource: 'watchInbox' })
+  async listArrivals({ folder, position, query, limit }: ListArrivalsOptions): Promise<ArrivalPage | AuthError | ApiError | NotFoundError | MissingDataError> {
+    if (!this.account) return new MissingDataError({ what: 'authenticated account', resource: 'mail watch' })
+    const labelId = WATCH_FOLDER_LABELS[folder]
+    if (!labelId) return new NotFoundError({ resource: `watch folder "${folder}". Supported: ${Object.keys(WATCH_FOLDER_LABELS).join(', ')}` })
 
-    const filterLabelId = WATCH_FOLDER_LABELS[folder]
-    if (!filterLabelId) {
-      throw new NotFoundError({ resource: `watch folder "${folder}". Supported: ${Object.keys(WATCH_FOLDER_LABELS).join(', ')}` })
+    // The profile cache lasts 24 hours; its history id would replay old arrivals.
+    const livePosition = async () => {
+      const profile = await this.getProfile({ skipCache: true })
+      if (profile instanceof Error) return profile
+      return profile.historyId
+    }
+    if (position === null) {
+      const now = await livePosition()
+      if (now instanceof Error) return now
+      return { arrivals: [], position: now, gap: false, hasMore: false }
     }
 
-    // Profile cache lasts 24 hours; its history cursor would replay old arrivals.
-    const seed = await this.getProfile({ skipCache: true })
-    if (seed instanceof Error) throw seed
-    let historyId = seed.historyId
+    const history = await this.listHistory({ startHistoryId: position, labelId, historyTypes: ['messageAdded'] })
+    if (history instanceof Error && isHistoryExpired(history)) {
+      const now = await livePosition()
+      if (now instanceof Error) return now
+      return { arrivals: [], position: now, gap: true, hasMore: false }
+    }
+    if (history instanceof Error) return history
 
-    while (!signal?.aborted) {
-      // listHistory returns errors as values — check and handle history expiry.
-      const historyResult = await this.listHistory({
-        startHistoryId: historyId,
-        labelId: filterLabelId,
-        historyTypes: ['messageAdded'],
-      })
-
-      if (historyResult instanceof AuthError) throw historyResult
-      if (historyResult instanceof Error && !isHistoryExpired(historyResult)) {
-        // Network blips must not end a watch that can run for days. Retry next tick.
-        console.error(`# Poll failed for ${this.account.email}, retrying: ${historyResult.message}`)
-      } else if (historyResult instanceof Error) {
-        // historyId expired — Google only keeps ~7 days. Re-seed.
-        const profile = await this.getProfile({ skipCache: true })
-        if (profile instanceof Error) throw profile
-        historyId = profile.historyId
-        // Retry once after reseed
-        const retryResult = await this.listHistory({ startHistoryId: historyId, labelId: filterLabelId, historyTypes: ['messageAdded'] })
-        if (retryResult instanceof Error) throw retryResult
-        yield* this.pollOnceFromHistory(retryResult, historyId, query, (newId) => { historyId = newId })
-      } else {
-        yield* this.pollOnceFromHistory(historyResult, historyId, query, (newId) => { historyId = newId })
+    // Whole history records, so the cursor never splits one.
+    const ids: string[] = []
+    let next = history.historyId
+    let hasMore = false
+    for (const record of history.history) {
+      const added = (record.messagesAdded ?? []).map((a) => a.message?.id).filter(isTruthy).filter((id) => !ids.includes(id))
+      if (ids.length > 0 && ids.length + added.length > limit) {
+        hasMore = true
+        break
       }
-
-      await abortableSleep(intervalMs, signal)
+      ids.push(...added)
+      if (record.id) next = record.id
     }
-  }
+    if (!hasMore) next = history.historyId
 
-  /** Single poll tick from pre-fetched history — yields WatchEvents for new messages. */
-  private async *pollOnceFromHistory(
-    historyData: { history: gmail_v1.Schema$History[]; historyId: string },
-    prevHistoryId: string,
-    query: string | undefined,
-    updateHistoryId: (newId: string) => void,
-  ): AsyncGenerator<WatchEvent> {
-    const { history, historyId: newHistoryId } = historyData
-
-    if (newHistoryId !== prevHistoryId) updateHistoryId(newHistoryId)
-
-    if (history.length === 0) return
-
-    // Collect unique message IDs from messageAdded events
-    const seenIds = new Set<string>()
-    const messageIds: string[] = []
-
-    for (const entry of history) {
-      for (const added of entry.messagesAdded ?? []) {
-        const id = added.message?.id
-        if (id && !seenIds.has(id)) {
-          seenIds.add(id)
-          messageIds.push(id)
-        }
-      }
-    }
-
-    if (messageIds.length === 0) return
-
-    // Hydrate messages with metadata (bounded concurrency).
-    // getMessage returns errors as values — auth errors abort via mapConcurrent,
-    // 404s (message deleted between history and hydration) are skipped.
-    const hydrated = await mapConcurrent(messageIds, async (msgId) => {
-      const msg = await this.getMessage({ messageId: msgId, format: 'metadata' })
-      if (msg instanceof AuthError) return msg // abort batch
-      if (msg instanceof Error) return null    // skip this message
+    // A message deleted since it arrived is a 404: skip it. Other errors keep the position.
+    const messages = await mapConcurrent(ids, async (messageId) => {
+      const msg = await this.getMessage({ messageId, format: 'metadata' })
+      if (isNotFoundError(msg)) return null
+      if (msg instanceof Error) return msg
       if ('raw' in msg) return null
       if (query && !matchesQuery(msg, query)) return null
       return msg
     })
-    if (hydrated instanceof Error) throw hydrated // propagate to generator consumer
-
-    for (const msg of hydrated) {
-      if (!msg) continue
-      yield {
-        account: this.account!,
-        type: 'new_message',
-        message: msg,
-        threadId: msg.threadId,
-      }
+    if (messages instanceof Error) return messages
+    return {
+      arrivals: messages.filter(isTruthy).map((message) => ({ message, threadId: message.threadId })),
+      position: next,
+      gap: false,
+      hasMore,
     }
   }
 

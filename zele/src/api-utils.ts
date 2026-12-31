@@ -211,6 +211,12 @@ export class UnsubscribeFailedError extends errore.createTaggedError({
 }) {}
 
 /** A Cloudflare REST API call failed. $reason holds Cloudflare's own error messages. */
+/** `mail watch` or the MCP event mail.received cannot read one account and folder. Names both, also when others work. */
+export class WatchSourceError extends errore.createTaggedError({
+  name: 'WatchSourceError',
+  message: 'Cannot watch $folder of $account: $reason',
+}) {}
+
 export class CloudflareApiError extends errore.createTaggedError({
   name: 'CloudflareApiError',
   message: 'Cloudflare $action failed: $reason',
@@ -303,7 +309,7 @@ export function isBackendError(err: any): boolean {
 }
 
 /** Sleep that resolves immediately when an AbortSignal fires.
- *  Used by watchInbox to make the poll interval interruptible. */
+ *  Makes poll intervals interruptible. */
 export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise<void>((resolve) => {
     if (signal?.aborted) return resolve()

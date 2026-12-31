@@ -900,6 +900,8 @@ export interface ClientEntry {
   appId: string
   accountType: AccountType
   capabilities: AccountCapability[]
+  /** Custom domains only: the selected mailbox address, or null for every mailbox. */
+  mailbox: string | null
   client: GmailClient | ImapSmtpClient | ZeleShClient | CloudflareMailClient
 }
 
@@ -912,16 +914,16 @@ export async function getClients(
   accounts?: string[],
 ): Promise<ClientEntry[]> {
   const allAccounts = await listAccounts()
+  // Every selector must match, or a typo would silently drop that account.
+  const unknown = (accounts ?? []).filter((selector) => selectAccounts({ accounts: allAccounts, selectors: [selector] }).length === 0)
+  if (unknown.length > 0) {
+    const available = allAccounts.length > 0 ? allAccounts.map(accountSelector).join(', ') : 'none'
+    throw new Error(`No account matches ${unknown.map((s) => `"${s}"`).join(', ')}. Log in with: zele login. Available: ${available}`)
+  }
   if (allAccounts.length === 0) {
     throw new Error('No accounts registered. Run: zele login')
   }
-
   const filtered = selectAccounts({ accounts: allAccounts, selectors: accounts })
-
-  if (filtered.length === 0) {
-    const available = allAccounts.map(accountSelector).join(', ')
-    throw new Error(`No matching accounts. Available: ${available}`)
-  }
 
   const results = await Promise.all(
     filtered.map(async ({ account, mailbox }): Promise<ClientEntry> => {
@@ -931,6 +933,7 @@ export async function getClients(
           appId: account.appId,
           accountType: 'zele_sh',
           capabilities: account.capabilities,
+          mailbox: null,
           client: new ZeleShClient({ account, loadApi: () => loadZeleShApi(account) }),
         }
       }
@@ -941,6 +944,7 @@ export async function getClients(
           appId: account.appId,
           accountType: 'cloudflare',
           capabilities: account.capabilities,
+          mailbox,
           client: new CloudflareMailClient({ account, mailbox, loadAccess: () => loadCloudflareAccess(account) }),
         }
       }
@@ -951,6 +955,7 @@ export async function getClients(
           appId: account.appId,
           accountType: 'imap_smtp',
           capabilities: account.capabilities,
+          mailbox: null,
           client: new ImapSmtpClient({
             account,
             loadCredentials: () => loadImapCredentials(account),
@@ -965,6 +970,7 @@ export async function getClients(
         appId: account.appId,
         accountType: 'google',
         capabilities: account.capabilities,
+        mailbox: null,
         client: new GmailClient({ auth, account }),
       }
     }),

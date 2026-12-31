@@ -8,4 +8,4 @@
 zele mail watch --folder inbox --folder spam --filter 'subject:verification' --timeout 300
 ```
 
-The first match from any folder (and any account) ends the watch. The output has a new `folder` field that says where the match arrived. Without `--folder` it still watches the inbox.
+Each printed email has a `folder` field that says where it arrived. Without `--folder` it still watches the inbox.

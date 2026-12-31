@@ -11,8 +11,8 @@ import PostalMime, { type Address } from 'postal-mime'
 import { createAuthClient } from 'better-auth/client'
 import { emailOTPClient } from 'better-auth/client/plugins'
 import * as errore from 'errore'
-import { ApiError, AuthError, NotFoundError, UnsupportedError, ZeleShSignedOutError, abortableSleep, isTruthy } from './api-utils.js'
-import { parseAuthResults, type AttachmentMeta, type ParsedMessage, type ThreadListItem, type ThreadListResult, type ThreadResult, type WatchEvent } from './gmail-client.js'
+import { ApiError, AuthError, NotFoundError, UnsupportedError, ValidationError, ZeleShSignedOutError, isTruthy } from './api-utils.js'
+import { parseAuthResults, type AttachmentMeta, type ParsedMessage, type ThreadListItem, type ThreadListResult, type ThreadResult, type Arrival, type ArrivalPage, type ListArrivalsOptions } from './gmail-client.js'
 import type { AccountId } from './auth.js'
 
 export const DEFAULT_ZELE_API_URL = 'https://zele.sh'
@@ -272,6 +272,34 @@ function toListItem(m: ZeleShMessage): ThreadListItem {
 // ZeleShClient: same method surface as ImapSmtpClient, so commands work unchanged.
 // ---------------------------------------------------------------------------
 
+const ARRIVAL_PAGE_SIZE = 100
+const ARRIVAL_SCAN_PAGES = 10
+/** How long after a newer message an older ULID can still be stored. */
+const ARRIVAL_OVERLAP_MS = 60_000
+const ULID_CHARS = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+const ULID_RE = /^[0-9A-HJKMNP-TV-Z]{26}$/
+
+/** Milliseconds in the first 10 characters of a ULID. */
+function ulidTime(id: string): number {
+  let ms = 0
+  for (const char of id.slice(0, 10)) ms = ms * 32 + ULID_CHARS.indexOf(char)
+  return ms
+}
+
+/** "<id>.<id>...": every ID within ARRIVAL_OVERLAP_MS of the newest, or "-" when there is none. */
+function formatArrivalPosition(ids: string[]): string {
+  const newest = ids.reduce((max, id) => (id > max ? id : max), '')
+  if (!newest) return '-'
+  const cutoff = ulidTime(newest) - ARRIVAL_OVERLAP_MS
+  return [...new Set(ids)].filter((id) => ulidTime(id) >= cutoff).sort().reverse().join('.')
+}
+
+function parseArrivalPosition(position: string): Set<string> | ValidationError {
+  if (position === '-') return new Set()
+  const ids = position.split('.')
+  if (!ids.every((id) => ULID_RE.test(id))) return new ValidationError({ field: 'cursor', reason: `"${position}" is not a zele.sh watch position` })
+  return new Set(ids)
+}
 const SERVER_FOLDERS = new Set(['inbox', 'archive', 'trash', 'spam', 'starred', 'all'])
 
 export class ZeleShClient {
@@ -427,39 +455,50 @@ export class ZeleShClient {
     return [{ email: this.account.email, primary: true }]
   }
 
-  /** Polls the newest page and yields messages with a newer ULID than the seed. */
-  async *watchInbox({
-    folder = 'inbox',
-    intervalMs = 15_000,
-    query,
-    signal,
-  }: {
-    folder?: string
-    intervalMs?: number
-    query?: string
-    signal?: AbortSignal
-  } = {}): AsyncGenerator<WatchEvent> {
-    const seed = await this.listThreads({ folder, query, maxResults: 1 })
-    if (seed instanceof Error) throw seed
-    let newest = seed.threads[0]?.id ?? ''
-    while (!signal?.aborted) {
-      await abortableSleep(intervalMs, signal)
-      if (signal?.aborted) return
-      const page = await this.listThreads({ folder, query, maxResults: 50 })
-      if (page instanceof AuthError || page instanceof ZeleShSignedOutError) throw page
-      if (page instanceof Error) {
-        console.error(`# Poll failed for ${this.account.email}, retrying: ${page.message}`)
-        continue
+  /**
+   * New messages, oldest first. The position is "<id>.<id>...": the newest message ID seen and
+   * the IDs seen within ARRIVAL_OVERLAP_MS of it, or "-" while the folder was empty. The server
+   * makes the ULID before it stores the mail, so a slow upload can store an older ID after a newer
+   * one: the list is read from the top until an ID is older than that window. More than
+   * ARRIVAL_SCAN_PAGES pages is a `gap`. The server applies the query, so the position only holds
+   * matching IDs: a cursor read again with another filter can return older mail.
+   */
+  async listArrivals({ folder, position, query, limit }: ListArrivalsOptions): Promise<ArrivalPage | ClientFail | ValidationError> {
+    const lower = folder.toLowerCase()
+    if (!SERVER_FOLDERS.has(lower)) return new ValidationError({ field: '--folder', reason: `zele.sh folders are ${[...SERVER_FOLDERS].join(', ')}` })
+    const seen = position === null ? null : parseArrivalPosition(position)
+    if (seen instanceof Error) return seen
+    const newest = seen ? [...seen].sort().at(-1) : undefined
+    // Start: the newest message and the ones within the window before it are already seen.
+    const cutoffOf = (top: string | undefined) => (top ? ulidTime(top) - ARRIVAL_OVERLAP_MS : -Infinity)
+    let cutoff = seen ? cutoffOf(newest) : null
+    const recent: ThreadListItem[] = []
+    let pageToken: string | undefined
+    let gap = true
+    for (let i = 0; i < ARRIVAL_SCAN_PAGES; i++) {
+      const page = await this.listThreads({ folder, query, maxResults: ARRIVAL_PAGE_SIZE, pageToken })
+      if (page instanceof Error) return page
+      const since = (cutoff ??= cutoffOf(page.threads[0]?.id))
+      const inWindow = page.threads.filter((t) => ulidTime(t.id) >= since)
+      recent.push(...inWindow)
+      if (!page.nextPageToken || inWindow.length < page.threads.length) {
+        gap = false
+        break
       }
-      const fresh = page.threads.filter((t) => t.id > newest).reverse()
-      for (const thread of fresh) {
-        newest = thread.id
-        const message = await this.getMessage({ messageId: thread.id })
-        if (message instanceof AuthError) throw message
-        if (message instanceof Error) continue
-        yield { account: this.account, type: 'new_message', message, threadId: thread.id }
-      }
+      pageToken = page.nextPageToken
     }
+    if (!seen) return { arrivals: [], position: formatArrivalPosition(recent.map((t) => t.id)), gap: false, hasMore: false }
+
+    const fresh = recent.filter((t) => !seen.has(t.id)).sort((x, y) => (x.id < y.id ? -1 : 1))
+    const page = fresh.slice(0, limit)
+    const arrivals: Arrival[] = []
+    for (const thread of page) {
+      const message = await this.getMessage({ messageId: thread.id })
+      if (message instanceof NotFoundError) continue
+      if (message instanceof Error) return message
+      arrivals.push({ message, threadId: thread.id })
+    }
+    return { arrivals, position: formatArrivalPosition([...seen, ...page.map((t) => t.id)]), gap, hasMore: fresh.length > page.length }
   }
 
   // ── Receive-only: everything below needs sending or drafts ──

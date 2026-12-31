@@ -27,17 +27,16 @@ import { registerWatchCommands } from './commands/watch.js'
 import { registerFilterCommands } from './commands/filter.js'
 import { registerInboxCommands } from './commands/inbox.js'
 import { registerDomainCommands } from './commands/domain.js'
-import { createMcpAction } from '@goke/mcp'
 import { createOutput } from './output.js'
 import { closeDb } from './db.js'
 
 const require = createRequire(import.meta.url)
 const { version } = require('../package.json')
 
-// Not exposed as MCP tools: interactive auth flows, shell setup, `domain remove`
+// Not exposed as MCP tools: the server itself, interactive auth flows, shell setup, `domain remove`
 // (stops routing and can delete all mail), and the long-running `mail watch`
-// (agents run it in a background shell instead).
-const MCP_EXCLUDED_COMMANDS = /^(login|logout|completions|mail watch|domain setup|domain remove|domain imap|domain password create)\b/
+// (MCP clients subscribe to the event mail.received instead).
+const MCP_EXCLUDED_COMMANDS = /^(mcp|login|logout|completions|mail watch|domain setup|domain remove|domain imap|domain password create)\b/
 
 const cli: ZeleCli = goke('zele').option(
   '--account [account]',
@@ -121,16 +120,17 @@ registerFilterCommands(cli)
 cli
   .command(
     'mcp',
-    'Start an MCP server over stdio. Every zele command becomes a tool, except login, logout, completions, mail watch and domain setup',
+    'Start an MCP server over stdio. Every zele command becomes a tool, except login, logout, completions, mail watch and domain setup. ' +
+      'Clients that support MCP events (protocol 2026-07-28) can subscribe to mail.received to be woken by new mail, for one, several or all accounts and folders',
   )
   .example('claude mcp add zele -- zele mcp')
-  .action(
-    createMcpAction({
-      cli,
-      serverVersion: version,
-      commandFilter: (name) => !MCP_EXCLUDED_COMMANDS.test(name),
-    }),
-  )
+  .example('opencode mcp add zele --global -- zele mcp')
+  .action(async () => {
+    // Loaded only here: the MCP SDK is not needed by other commands.
+    const { createMcpServerFactory } = await import('./mcp-server.js')
+    const { serveStdio } = await import('@modelcontextprotocol/server/stdio')
+    serveStdio(createMcpServerFactory({ cli, version, commandFilter: (name) => !MCP_EXCLUDED_COMMANDS.test(name) }))
+  })
 
 // ---------------------------------------------------------------------------
 // Help & version

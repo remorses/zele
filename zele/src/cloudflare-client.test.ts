@@ -448,36 +448,46 @@ test('domain-wide filtered pages merge mailboxes newest first without skipping m
   `)
 })
 
-test('watch seeds with one mailbox list plus one list per mailbox and catches late mail, also in a new mailbox', async () => {
+test('arrivals start with one mailbox list plus one list per mailbox, catch late mail, also in a new mailbox, and replay by position', async () => {
   const r2 = createFakeR2()
   for (let i = 0; i < 1000; i++) storeInbound(r2, { subject: `Newsletter ${i}`, at: START_MS - i * MINUTE_MS })
-  // A message list from the top of the folder (no start_after or cursor) after the first one is the first poll.
-  let topLists = 0
-  let seedCalls = 0
-  r2.hooks.onList = (params) => {
-    if (params.start_after || params.cursor || params.delimiter) return
-    topLists++
-    if (topLists !== 2) return
-    // Minus this list and the mailbox list of the same poll.
-    seedCalls = r2.lists.length - 2
-    // Stamped 10 seconds before the newest seen message, but stored after the seed listed.
-    storeInbound(r2, { subject: 'Invoice late', at: START_MS - 10_000 })
-    storeInbound(r2, { subject: 'Invoice new alias', at: START_MS - 20_000, mailbox: 'new' })
+  const client = r2.client()
+  const start = await client.listArrivals({ folder: 'inbox', position: null, limit: 100 })
+  if (start instanceof Error) throw start
+  const startCalls = r2.lists.length
+  // Stamped 10 seconds before the newest seen message, but stored after the start listed.
+  storeInbound(r2, { subject: 'Invoice late', at: START_MS - 10_000 })
+  storeInbound(r2, { subject: 'Invoice new alias', at: START_MS - 20_000, mailbox: 'new' })
+  storeInbound(r2, { subject: 'Newsletter new', at: START_MS + 5_000 })
+  const subjects = (page: Awaited<ReturnType<typeof client.listArrivals>>) => {
+    if (page instanceof Error) throw page
+    return { subjects: page.arrivals.map((a) => `${a.address}: ${a.message.subject}`), hasMore: page.hasMore }
   }
-  const controller = new AbortController()
-  const watch = r2.client().watchInbox({ query: 'invoice', intervalMs: 0, signal: controller.signal })
-  const first = await watch.next()
-  const second = await watch.next()
-  controller.abort()
-  await watch.return(undefined)
-  const subject = (r: typeof first) => (r.value?.type === 'new_message' ? r.value.message.subject : null)
-  expect({ seedCalls, subjects: [subject(first), subject(second)] }).toMatchInlineSnapshot(`
+  const first = await client.listArrivals({ folder: 'inbox', position: start.position, query: 'invoice', limit: 2 })
+  if (first instanceof Error) throw first
+  const rest = await client.listArrivals({ folder: 'inbox', position: first.position, query: 'invoice', limit: 2 })
+  const replay = await client.listArrivals({ folder: 'inbox', position: start.position, query: 'invoice', limit: 100 })
+  expect({ startCalls, first: subjects(first), rest: subjects(rest), replay: subjects(replay) }).toMatchInlineSnapshot(`
     {
-      "seedCalls": 2,
-      "subjects": [
-        "Invoice late",
-        "Invoice new alias",
-      ],
+      "first": {
+        "hasMore": true,
+        "subjects": [
+          "new@example.com: Invoice new alias",
+          "hello@example.com: Invoice late",
+        ],
+      },
+      "replay": {
+        "hasMore": false,
+        "subjects": [
+          "new@example.com: Invoice new alias",
+          "hello@example.com: Invoice late",
+        ],
+      },
+      "rest": {
+        "hasMore": false,
+        "subjects": [],
+      },
+      "startCalls": 2,
     }
   `)
 })

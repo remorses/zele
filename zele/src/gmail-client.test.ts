@@ -22,7 +22,7 @@ const auth = new OAuth2Client()
 const client = new GmailClient({ auth })
 const WATCH_FIXTURE_TIMEOUT_MS = 3_000
 
-test('watch seeds and recovers from live history, not a cached profile', async () => {
+test('mail arrivals start from live history, not a cached profile, and report expired history as a gap', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zele-watch-test-'))
   await using cleanup = new AsyncDisposableStack()
   cleanup.defer(() => fs.rmSync(home, { recursive: true, force: true }))
@@ -31,7 +31,7 @@ test('watch seeds and recovers from live history, not a cached profile', async (
     env: { ...process.env, HOME: home },
     signal: AbortSignal.timeout(WATCH_FIXTURE_TIMEOUT_MS),
   })
-  expect(result.stdout).toContain('Cached profiles preserved; two fresh watches and live recovery verified')
+  expect(result.stdout).toContain('Cached profiles preserved; two fresh starts and expired history verified')
 })
 
 function listThread(messages: Array<{

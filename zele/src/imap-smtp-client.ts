@@ -14,7 +14,7 @@ import type SMTPTransport from 'nodemailer/lib/smtp-transport/index.js'
 import type SMTPConnection from 'nodemailer/lib/smtp-connection/index.js'
 import { createMimeMessage } from 'mimetext'
 import * as errore from 'errore'
-import { AuthError, ApiError, SendUncertainError, UnsupportedError, EmptyThreadError, NotFoundError, SelfRecipientError, AmbiguousRecipientError, UnseenLatestError, mapConcurrent, withRetry, abortableSleep } from './api-utils.js'
+import { AuthError, ApiError, SendUncertainError, UnsupportedError, EmptyThreadError, NotFoundError, SelfRecipientError, AmbiguousRecipientError, UnseenLatestError, ValidationError, mapConcurrent, withRetry } from './api-utils.js'
 import { buildOutgoingMime, downloadAttachments, resolveReplyRecipients, replySubject, threadAnchor, checkThreadLatestSeen, type SentInThread, type ThreadReplyEnvelope } from './email-utils.js'
 import { renderEmailBody } from './output.js'
 import type { AccountId, ImapSmtpCredentials } from './auth.js'
@@ -24,7 +24,9 @@ import type {
   ThreadResult,
   ThreadData,
   ParsedMessage,
-  WatchEvent,
+  Arrival,
+  ArrivalPage,
+  ListArrivalsOptions,
   Sender,
   AttachmentMeta,
 } from './gmail-client.js'
@@ -1184,94 +1186,52 @@ export class ImapSmtpClient {
   }
 
   // =========================================================================
-  // Watch (IMAP polling — simplified version without IDLE)
+  // Arrivals: new messages after a UID (mail watch, MCP events)
   // =========================================================================
 
-  async *watchInbox({
-    folder = 'inbox',
-    intervalMs = 15_000,
-    query,
-    signal,
-  }: {
-    folder?: string
-    intervalMs?: number
-    query?: string
-    signal?: AbortSignal
-  } = {}): AsyncGenerator<WatchEvent> {
-    // Resolve folder path once (use a fresh connection)
-    let imapFolder = 'INBOX'
-    const resolveResult = await this.withImap(async (client) => {
-      return this.resolveMailboxPath(client, folder)
-    })
-    if (resolveResult instanceof Error) throw resolveResult
-    imapFolder = resolveResult as string
-
-    let lastUid = 0
-
-    // Seed with current highest UID
-    const seedResult = await this.withImap(async (client) => {
-      const lock = await client.getMailboxLock(imapFolder)
+  /**
+   * Messages with a UID above `position` ("<uidvalidity>:<uid>"), oldest first. A new UIDVALIDITY
+   * means the server renumbered the folder, so old UIDs say nothing: that is a `gap`.
+   */
+  async listArrivals({ folder, position, query, limit }: ListArrivalsOptions): Promise<ArrivalPage | ValidationError | AuthError | ApiError> {
+    // starred and all are searches over INBOX, not folders with their own UIDs.
+    if (['starred', 'all'].includes(folder.toLowerCase())) {
+      return new ValidationError({ field: '--folder', reason: `IMAP accounts cannot watch "${folder}". Watch a real folder like inbox or spam` })
+    }
+    return this.withImap(async (client): Promise<ArrivalPage | ValidationError> => {
+      const path = await this.resolveMailboxPath(client, folder)
+      // A missing mailbox would fail every poll like a network error.
+      if (path !== 'INBOX' && !(await client.list()).some((m) => m.path === path)) {
+        return new ValidationError({ field: '--folder', reason: `no IMAP folder "${folder}" on ${this.account.email}` })
+      }
+      const lock = await client.getMailboxLock(path)
       try {
-        const searchResult = await client.search({ all: true }, { uid: true })
-        const uids = searchResult || []
-        return uids.length > 0 ? Math.max(...uids) : 0
+        const box = client.mailbox as MailboxObject
+        const validity = String(box.uidValidity)
+        const now = `${validity}:${Math.max(0, box.uidNext - 1)}`
+        if (position === null) return { arrivals: [], position: now, gap: false, hasMore: false }
+        const [oldValidity, oldUid = ''] = position.split(':')
+        const last = Number(oldUid)
+        if (oldValidity !== validity || !Number.isSafeInteger(last)) return { arrivals: [], position: now, gap: true, hasMore: false }
+
+        // "N:*" also returns the highest UID when it is below N.
+        const found = (await client.search({ uid: `${last + 1}:*` }, { uid: true })) || []
+        const uids = found.filter((uid) => uid > last).sort((a, b) => a - b)
+        const page = uids.slice(0, limit)
+        const arrivals: Arrival[] = []
+        if (page.length > 0) {
+          for await (const msg of client.fetch(page.join(','), { uid: true, envelope: true, flags: true, source: true }, { uid: true })) {
+            const message = this.parseImapMessage({ message: msg, folder: path })
+            if (query && !matchesQuery(message, query)) continue
+            arrivals.push({ message, threadId: makeThreadId(path, msg.uid) })
+          }
+        }
+        arrivals.sort((a, b) => parseThreadId(a.threadId).uid - parseThreadId(b.threadId).uid)
+        return { arrivals, position: `${validity}:${page.at(-1) ?? last}`, gap: false, hasMore: uids.length > page.length }
       } finally {
         lock.release()
       }
     })
-    if (seedResult instanceof Error) throw seedResult
-    lastUid = seedResult as number
-
-    while (!signal?.aborted) {
-      // Check for new messages since lastUid
-      const pollResult = await this.withImap(async (client) => {
-        const lock = await client.getMailboxLock(imapFolder)
-        try {
-          // Search for UIDs > lastUid
-          const searchResult = await client.search({ uid: `${lastUid + 1}:*` }, { uid: true })
-          const uids = searchResult || []
-          const newUids = uids.filter((u) => u > lastUid)
-
-          const events: WatchEvent[] = []
-          if (newUids.length > 0) {
-            const uidRange = newUids.join(',')
-            for await (const msg of client.fetch(uidRange, {
-              uid: true,
-              envelope: true,
-              flags: true,
-              source: true,
-            }, { uid: true })) {
-              const parsed = this.parseImapMessage({ message: msg, folder: imapFolder })
-              events.push({
-                account: this.account,
-                type: 'new_message',
-                message: parsed,
-                threadId: makeThreadId(imapFolder, msg.uid),
-              })
-              if (msg.uid > lastUid) lastUid = msg.uid
-            }
-          }
-          return events
-        } finally {
-          lock.release()
-        }
-      })
-
-      if (pollResult instanceof AuthError) throw pollResult
-      // Network blips must not end a watch that can run for days. Retry next tick.
-      if (pollResult instanceof Error) {
-        console.error(`# Poll failed for ${this.account.email}, retrying: ${pollResult.message}`)
-        await abortableSleep(intervalMs, signal)
-        continue
-      }
-      for (const event of pollResult as WatchEvent[]) {
-        // Client-side query filtering (basic: from:, to:, subject:, is:unread, is:starred)
-        if (query && !matchesQuery(event.message, query)) continue
-        yield event
-      }
-
-      await abortableSleep(intervalMs, signal)
-    }
   }
 
   // =========================================================================

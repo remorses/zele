@@ -26,7 +26,7 @@ function asError(err: unknown): Error {
   return err instanceof Error ? err : new Error(String(err))
 }
 
-async function loadClients(accounts?: string[]): Promise<ClientEntry[] | Error> {
+export async function loadClients(accounts?: string[]): Promise<ClientEntry[] | Error> {
   try {
     return await getClients(accounts)
   } catch (err) {

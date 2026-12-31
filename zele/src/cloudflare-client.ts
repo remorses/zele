@@ -31,7 +31,6 @@ import {
   SendUncertainError,
   UnsupportedError,
   ValidationError,
-  abortableSleep,
   isTruthy,
   mapConcurrent,
 } from './api-utils.js'
@@ -64,7 +63,7 @@ import {
   type MessageLocation,
 } from './cloudflare-api.js'
 import { buildOutgoingMime, checkThreadLatestSeen, replySubject, resolveReplyRecipients, threadAnchor, type SentInThread, type ThreadReplyEnvelope } from './email-utils.js'
-import { type ParsedMessage, type ThreadListItem, type ThreadListResult, type ThreadResult, type WatchEvent } from './gmail-client.js'
+import { type ParsedMessage, type ThreadListItem, type ThreadListResult, type ThreadResult, type Arrival, type ArrivalPage, type ListArrivalsOptions } from './gmail-client.js'
 import { renderEmailBody } from './output.js'
 import { parseRawMessage } from './zele-sh-client.js'
 
@@ -97,7 +96,6 @@ const LIST_BATCH = 100
 const MAX_SEARCH_SCANNED = 1000
 /** Mailboxes listed at the same time by a domain-wide list or watch. */
 const MAILBOX_CONCURRENCY = 4
-const DEFAULT_WATCH_INTERVAL_MS = 15_000
 /** Watch re-checks messages this much older than the newest one seen: a Worker can store mail a moment after a newer stamp. */
 const WATCH_OVERLAP_MS = 60_000
 /** Sorts after every base64url index char, so start_after <prefix><stamp>.~ skips exactly that message. */
@@ -107,6 +105,7 @@ const HEADER_SCAN_BYTES = 64 * 1024
 
 const HTTP_TOO_MANY_REQUESTS = 429
 const HTTP_SERVER_ERROR = 500
+const HTTP_NOT_FOUND = 404
 /** Cloudflare error codes of send_raw that need a specific hint. */
 const SEND_PLAN_RESTRICTED = 10208
 const SEND_SENDER_NOT_CONFIGURED = 10204
@@ -534,31 +533,21 @@ export class CloudflareMailClient {
   }
 
   /**
-   * Polls the top of each mailbox folder (the selected one, or every mailbox, found again on
-   * each poll so new aliases show up). Each poll lists until it reaches a message older than
-   * the newest seen one minus WATCH_OVERLAP_MS (usually one call per mailbox), then yields the
-   * unseen ones that match the query, oldest first. The query never changes how much is listed.
+   * New mail of the watched mailboxes (the selected one, or every mailbox, found again on each call
+   * so new aliases show up), oldest first. The position is "<newest ms>.<stamp>.<stamp>": the
+   * newest message time seen and the stamps seen within WATCH_OVERLAP_MS of it. Each mailbox is
+   * listed from the top until a message is older than that window (usually one call), because
+   * the Worker can store a message a moment after a newer stamp. R2 keeps all mail, so there is
+   * never a gap. The query never changes how much is listed or how far the position moves.
    */
-  async *watchInbox({
-    folder = 'inbox',
-    intervalMs = DEFAULT_WATCH_INTERVAL_MS,
-    query,
-    signal,
-  }: {
-    folder?: string
-    intervalMs?: number
-    query?: string
-    signal?: AbortSignal
-  } = {}): AsyncGenerator<WatchEvent> {
+  async listArrivals({ folder, position, query, limit }: ListArrivalsOptions): Promise<ArrivalPage | Fail | ValidationError> {
     const box = folder.toLowerCase()
-    if (!isCloudflareFolder(box)) throw new ValidationError({ field: '--folder', reason: `custom-domain folders are ${CLOUDFLARE_FOLDERS.join(', ')}` })
-    const terms = parseQuery(query)
-    /** Message IDs seen within the overlap window, with their time. newestMs stays null while the folders are empty. */
-    const seen = new Map<string, number>()
-    const state: { newestMs: number | null } = { newestMs: null }
+    if (!isCloudflareFolder(box)) return new ValidationError({ field: '--folder', reason: `custom-domain folders are ${CLOUDFLARE_FOLDERS.join(', ')}` })
+    const since = position === null ? null : parseArrivalPosition(position)
+    if (since instanceof Error) return since
     type Recent = ListedMessage & { ms: number }
 
-    /** Lists one mailbox from the top until a message is older than cutoff. A null cutoff (seed) starts at its newest message. */
+    /** Lists one mailbox from the top until a message is older than cutoff. A null cutoff (start) reads its newest messages. */
     const scanTop = async ({ access, mailbox, cutoff }: { access: CloudflareAccess; mailbox: string; cutoff: number | null }) => {
       const prefix = folderPrefix({ domain: this.domain, mailbox, folder: box })
       const recent: Recent[] = []
@@ -575,51 +564,35 @@ export class CloudflareMailClient {
         startAfter = page.lastKey ?? undefined
       }
     }
-    /** Recent messages of every watched mailbox, newest first. */
-    const scan = async ({ access, cutoff }: { access: CloudflareAccess; cutoff: number | null }) => {
-      const mailboxes = await this.mailboxes(access)
-      if (mailboxes instanceof Error) return mailboxes
-      const recent = await mapConcurrent(mailboxes, (mailbox) => scanTop({ access, mailbox, cutoff }), MAILBOX_CONCURRENCY)
-      if (recent instanceof Error) return recent
-      return recent.flat().sort((a, b) => (a.location.stamp < b.location.stamp ? -1 : 1))
-    }
-    const remember = (recent: Recent[]) => {
-      for (const item of recent) {
-        seen.set(item.thread.id, item.ms)
-        state.newestMs = Math.max(state.newestMs ?? item.ms, item.ms)
-      }
-      const newestMs = state.newestMs
-      if (newestMs !== null) for (const [id, ms] of seen) if (ms < newestMs - WATCH_OVERLAP_MS) seen.delete(id)
-    }
 
     const access = await this.loadAccess()
-    if (access instanceof Error) throw access
-    const seed = await scan({ access, cutoff: null })
-    if (seed instanceof Error) throw seed
-    remember(seed)
-    while (!signal?.aborted) {
-      await abortableSleep(intervalMs, signal)
-      if (signal?.aborted) return
-      const current = await this.loadAccess()
-      // Folders that were empty so far have only new messages.
-      const cutoff = state.newestMs === null ? -Infinity : state.newestMs - WATCH_OVERLAP_MS
-      const recent = current instanceof Error ? current : await scan({ access: current, cutoff })
-      if (recent instanceof AuthError || recent instanceof CloudflareAuthError) throw recent
-      if (recent instanceof Error) {
-        console.error(`# Poll failed for ${this.account.email}, retrying: ${recent.message}`)
-        continue
-      }
-      const fresh = recent.filter((item) => !seen.has(item.thread.id)).reverse()
-      remember(recent)
-      for (const item of fresh) {
-        if (!matchesQuery(item.thread, terms)) continue
-        if (current instanceof Error) break
-        const loaded = await this.loadKey({ access: current, messageId: item.thread.id, key: item.key, location: item.location })
-        if (loaded instanceof AuthError || loaded instanceof CloudflareAuthError) throw loaded
-        if (loaded instanceof Error) continue
-        yield { account: this.account, type: 'new_message', message: loaded.message, threadId: item.thread.id }
-      }
+    if (access instanceof Error) return access
+    const mailboxes = await this.mailboxes(access)
+    if (mailboxes instanceof Error) return mailboxes
+    // Folders that were empty so far have only new messages.
+    const cutoff = since === null ? null : since.ms === null ? -Infinity : since.ms - WATCH_OVERLAP_MS
+    const scans = await mapConcurrent(mailboxes, (mailbox) => scanTop({ access, mailbox, cutoff }), MAILBOX_CONCURRENCY)
+    if (scans instanceof Error) return scans
+    const recent = scans.flat().sort((a, b) => a.ms - b.ms || (a.location.stamp > b.location.stamp ? -1 : 1))
+
+    const fresh = since === null ? [] : recent.filter((item) => !since.stamps.has(item.location.stamp))
+    const page = fresh.slice(0, limit)
+    const read = since === null ? recent : page
+    const newestMs = Math.max(since?.ms ?? -Infinity, ...read.map((item) => item.ms))
+    const stamps = [...(since?.stamps ?? []), ...read.map((item) => item.location.stamp)]
+    const next = formatArrivalPosition({ ms: Number.isFinite(newestMs) ? newestMs : null, stamps })
+
+    const terms = parseQuery(query)
+    const arrivals: Arrival[] = []
+    for (const item of page) {
+      if (!matchesQuery(item.thread, terms)) continue
+      const loaded = await this.loadKey({ access, messageId: item.thread.id, key: item.key, location: item.location })
+      // Deleted since it was listed. Any other error keeps the position, so the next call reads it again.
+      if (loaded instanceof CloudflareApiError && cloudflareStatus(loaded.cause) === HTTP_NOT_FOUND) continue
+      if (loaded instanceof Error) return loaded
+      arrivals.push({ message: loaded.message, threadId: item.thread.id, address: this.address(item.location.mailbox) })
     }
+    return { arrivals, position: next, gap: false, hasMore: fresh.length > page.length }
   }
 
   // ── Send ──
@@ -915,6 +888,22 @@ function toThreadResult(message: ParsedMessage): ThreadResult {
     },
     raw: {},
   }
+}
+
+type ArrivalPosition = { ms: number | null; stamps: Set<string> }
+
+/** "<newest ms>.<stamp>.<stamp>", or "-" while the watched folders were empty. Keeps only stamps inside the overlap window. */
+function formatArrivalPosition({ ms, stamps }: { ms: number | null; stamps: string[] }): string {
+  if (ms === null) return '-'
+  const recent = [...new Set(stamps)].filter((stamp) => stampTime(stamp).getTime() >= ms - WATCH_OVERLAP_MS)
+  return [String(ms), ...recent].join('.')
+}
+
+function parseArrivalPosition(position: string): ArrivalPosition | ValidationError {
+  if (position === '-') return { ms: null, stamps: new Set() }
+  const [ms = '', ...stamps] = position.split('.')
+  if (!/^\d+$/.test(ms) || !stamps.every(isStamp)) return new ValidationError({ field: 'cursor', reason: `"${position}" is not a custom-domain watch position` })
+  return { ms: Number(ms), stamps: new Set(stamps) }
 }
 
 const QUERY_FIELDS = ['from', 'to', 'subject', 'deliveredto'] as const
