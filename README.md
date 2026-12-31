@@ -219,7 +219,18 @@ Run **`zele domain setup <domain>` again** after a zele upgrade to update the Wo
 
 `zele domain remove <domain>` stops zele routing and removes the local account. Mail stays in R2 unless you pass `--delete-mail`. The shared Worker, bucket, DNS records, and Email Sending configuration stay.
 
-Supported commands include list, read, search (`from:`, `to:`, `subject:`, `deliveredto:` and plain words), send, reply, forward, archive, trash, attachments, and watch. There is **no unread, star, spam, draft, label, or calendar support** in the CLI; mail apps get unread, star and drafts through IMAP. Read the [Cloudflare mail guide](./website/src/pages/docs/cloudflare-mail.mdx) for data flow, permissions, search limits, and removal details.
+**New mail starts unread.** `mail read` leaves the flag alone. Use `read-mark` or `unread-mark` to change it. All machines and IMAP apps share the flag in R2, even after a folder move. IMAP is optional.
+
+```bash
+zele mail list --account hello@example.com --filter 'is:unread'
+zele mail search 'is:read from:ann' --account hello@example.com
+zele mail read-mark <thread-id> --account hello@example.com
+zele mail unread-mark <thread-id> --account hello@example.com
+```
+
+**Upgrading?** Update zele on each machine. Run `zele domain setup example.com` to install Worker v9. Keep `--receive-only` if you used it before. Older deliveries and CLI Sent copies default to read. If you already use IMAP, open your mail app to sync existing unread flags. Large mailboxes can take several polls. Sending a reply leaves the read flag unchanged.
+
+The CLI also supports send, reply, forward, archive, trash, attachments, and watch. Stars and drafts require a mail app. Read the [Cloudflare mail guide](./website/src/pages/docs/cloudflare-mail.mdx) for data flow, permissions, search limits, and removal details.
 
 #### Apple Mail, Thunderbird and phones (IMAP and SMTP)
 
@@ -267,7 +278,7 @@ zele domain imap disable example.com --force  # off for the whole domain, delete
 
 An app password opens **one mailbox** and can only send as its address. It cannot change your Cloudflare account. Sending keeps your Cloudflare plan rules: Workers Free sends only to verified addresses.
 
-**Limits.** A large mailbox (tens of thousands of messages) needs Workers Paid: Workers Free allows 100,000 requests and 5 million database rows read per day, and a first sync can pass that. There is no push yet: mail apps check for new mail on their own timer. Folders are fixed: Inbox, Sent, Drafts, Archive, Trash. The CLI does not show the read and star state that mail apps set. Read the [mail apps guide](./website/src/pages/docs/mail-apps.mdx) for per-app steps, privacy and problems. The gateway is open source, in `gateway/` of this repository; its contract with the Worker is in `docs/imap-gateway.md`.
+**Limits.** A large mailbox (tens of thousands of messages) needs Workers Paid: Workers Free allows 100,000 requests and 5 million database rows read per day, and a first sync can pass that. There is no push yet: mail apps check for new mail on their own timer. Folders are fixed: Inbox, Sent, Drafts, Archive, Trash. The CLI shares read state with mail apps. Stars stay in mail apps. Read the [mail apps guide](./website/src/pages/docs/mail-apps.mdx) for per-app steps, privacy and problems. The gateway is open source, in `gateway/` of this repository; its contract with the Worker is in `docs/imap-gateway.md`.
 
 ### Account management
 
@@ -334,7 +345,7 @@ zele mail watch --after <cursor>                  # resume: mail since the last 
 
 Every command that takes a thread ID also takes the link from Gmail's address bar, and the draft commands take an open draft's link.
 
-`mail list` defaults to **Inbox**. Use `--folder sent` for mail you sent. `is:unread` on `mail list` only matches unread Inbox threads. `mail search` looks in Inbox and Sent on IMAP, and Gmail all-mail on Google accounts.
+`mail list` defaults to **Inbox**. Use `--folder sent` for mail you sent. `is:unread` filters the selected folder. `mail search` looks in Inbox and Sent on IMAP, and Gmail all-mail on Google accounts.
 
 **Reply safety.** `mail reply` and `mail send --thread-id` **refuse to send** unless `mail read` already showed the live last message in that thread. This stops agents from answering a stale view after a new reply arrives. `--dry-run` does not send, so it skips the check. `--force` skips it too.
 
@@ -577,15 +588,15 @@ Google and IMAP/SMTP accounts work side by side. `mail list` merges results from
 |---|---|---|---|---|
 | List, read, search emails | yes | yes | yes | yes (search matches text in from, to, subject) |
 | Send, reply, forward | yes | yes (requires SMTP) | no (receive only) | yes |
-| Star, archive, trash, mark read | yes | yes | yes | archive and trash only |
+| Star, archive, trash, mark read | yes | yes | yes | archive, trash, mark read and unread |
 | Drafts | yes | yes | no | no |
 | Attachments | yes | yes | yes | yes |
 | Watch for new emails | yes | yes | yes | yes |
-| Date/sender/subject filters | yes | yes | from/to/subject only | no |
+| Date/sender/subject filters | yes | yes | from/to/subject only | sender and subject only |
 | Labels | yes | no (IMAP uses folders) | no | no |
 | Filters | yes | no | no | no |
 | Calendar | yes | iCloud via `login icloud` | no | no |
-| Gmail search operators | full | subset (see table above) | from:, to:, subject:, is:unread | plain text only |
+| Gmail search operators | full | subset (see table above) | from:, to:, subject:, is:unread | from:, to:, subject:, deliveredto:, is:read, is:unread |
 
 ## Output
 

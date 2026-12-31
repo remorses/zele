@@ -40,7 +40,7 @@ function createFakeR2() {
     const page = remaining.slice(0, perPage)
     const truncated = remaining.length > perPage
     return {
-      result: page.map((key) => ({ key, custom_metadata: objects.get(key)!.customMetadata })),
+      result: page.map((key) => ({ key, size: objects.get(key)!.body.length, custom_metadata: objects.get(key)!.customMetadata })),
       result_info: { cursor: truncated ? Buffer.from(page.at(-1)!).toString('base64url') : '', is_truncated: truncated, per_page: perPage },
     }
   }
@@ -136,6 +136,60 @@ async function listAll(client: CloudflareMailClient, { query, maxResults }: { qu
   }
 }
 
+test('read state follows the mailbox and stamp across clients, pages and moves', async () => {
+  const r2 = createFakeR2()
+  const address = 'alice@example.com'
+  const alice = r2.client(address)
+  storeInbound(r2, { mailbox: 'alice', subject: 'legacy', at: START_MS })
+  for (const i of [1, 2, 3]) {
+    await deliver(r2, { rcpt: address, mailFrom: 'b@shop.org', headers: { Subject: 'Order ' + i }, at: START_MS + i })
+  }
+  expect(await listAll(alice, { query: 'is:read', maxResults: 1 })).toEqual([['legacy']])
+  const list = await alice.listThreads({ query: 'IS:UNREAD subject:order' })
+  if (list instanceof Error) throw list
+  expect(list.threads.map((t) => t.subject)).toEqual(['Order 3', 'Order 2', 'Order 1'])
+  const threadId = list.threads[0]!.id
+  const other = r2.client()
+  const before = [...r2.objects.entries()]
+  expect(await other.getThread({ threadId })).toMatchObject({ parsed: { hasUnread: true, messages: [{ unread: true, labelIds: ['INBOX', 'UNREAD'] }] } })
+  expect([...r2.objects.entries()]).toEqual(before)
+  expect(await alice.markAsRead({ threadIds: [threadId, list.threads[2]!.id] })).toBeUndefined()
+  expect(await listAll(other, { query: 'is:read', maxResults: 1 })).toEqual([['Order 3'], ['Order 1'], ['legacy']])
+  expect(await other.archive({ threadIds: [threadId] })).toBeUndefined()
+  expect(await alice.getMessage({ messageId: threadId })).toMatchObject({ unread: false, labelIds: [] })
+  expect(await alice.markAsUnread({ threadIds: [threadId] })).toBeUndefined()
+  expect(await other.trash({ threadId })).toBeUndefined()
+  expect(await other.listThreads({ folder: 'trash', query: 'is:unread' })).toMatchObject({ threads: [{ subject: 'Order 3', unread: true }] })
+  expect(await other.untrash({ threadId })).toBeUndefined()
+  expect(await listAll(alice, { query: 'is:unread', maxResults: 1 })).toEqual([['Order 3'], ['Order 2'], []])
+  expect(await r2.client('bob@example.com').markAsRead({ threadIds: [threadId] })).toBeInstanceOf(Error)
+  expect(await alice.markAsRead({ threadIds: ['alice:inbox:' + newStamp()] })).toBeInstanceOf(Error)
+})
+
+test('flag pagination spans other folders without leaking marks across mailboxes', async () => {
+  const r2 = createFakeR2()
+  const at = START_MS
+  const stamp = newStamp(at)
+  storeInbound(r2, { subject: 'is:unread', at, stamp })
+  storeInbound(r2, { subject: 'Other mailbox', mailbox: 'other', at, stamp })
+  storeInbound(r2, { subject: 'Newer', at: at + 2000 })
+  const client = r2.client()
+  // An older inbox message can have thousands of marks from other folders ahead of it.
+  for (let i = 1; i <= 1900; i++) {
+    r2.objects.set(`${DOMAIN}/hello/.seen/${newStamp(at + i)}`, { body: Buffer.from('read') })
+  }
+  expect(await client.markAsUnread({ threadIds: ['hello:inbox:' + stamp] })).toBeUndefined()
+  expect(await listAll(client, { query: 'is:unread', maxResults: 10 })).toEqual([['is:unread']])
+  expect(await listAll(client, { query: 'is:read', maxResults: 10 })).toEqual([['Newer', 'Other mailbox']])
+  r2.lists.length = 0
+  expect(await listAll(client, { query: 'subject:missing', maxResults: 10 })).toEqual([[]])
+  expect(r2.lists.filter((page) => page.prefix?.includes('/.seen/'))).toHaveLength(0)
+  expect(await listAll(client, { query: 'is:read is:unread', maxResults: 10 })).toEqual([[]])
+  expect(await client.markAsRead({ threadIds: ['hello:inbox:' + stamp] })).toBeUndefined()
+  expect(await listAll(client, { query: '"is:unread"', maxResults: 10 })).toEqual([['is:unread']])
+  expect(await listAll(client, { query: 'is:unread', maxResults: 10 })).toEqual([[]])
+})
+
 test('reply comes from the mailbox that received the mail, whatever the To header says', async () => {
   const r2 = createFakeR2()
   await deliver(r2, {
@@ -184,12 +238,14 @@ test('a selected address reads only its own prefix; the domain reads every mailb
   }
 
   r2.lists.length = 0
+  const prefixOf = (params: ListParams) => params.prefix?.replace(/\d{13}-[0-9a-f]{8}$/, '<stamp>')
   const alice = await r2.client('alice@example.com').listThreads()
   if (alice instanceof Error) throw alice
   expect({ subjects: alice.threads.map((t) => t.subject), prefixes: r2.lists.map((l) => l.prefix) }).toMatchInlineSnapshot(`
     {
       "prefixes": [
         "example.com/alice/inbox/",
+        "example.com/alice/.seen/",
       ],
       "subjects": [
         "To alice@example.com #2",
@@ -200,17 +256,21 @@ test('a selected address reads only its own prefix; the domain reads every mailb
 
   r2.lists.length = 0
   const all = await listAll(r2.client(), { maxResults: 3 })
-  expect({ pages: all, calls: r2.lists.map((l) => `${l.prefix}${l.delimiter ? ' (mailboxes)' : ''}`) }).toMatchInlineSnapshot(`
+  expect({ pages: all, calls: r2.lists.map((l) => `${prefixOf(l)}${l.delimiter ? ' (mailboxes)' : ''}`) }).toMatchInlineSnapshot(`
     {
       "calls": [
         "example.com/ (mailboxes)",
         "example.com/alice/inbox/",
         "example.com/bob/inbox/",
         "example.com/hello/inbox/",
+        "example.com/alice/.seen/",
+        "example.com/bob/.seen/<stamp>",
+        "example.com/hello/.seen/<stamp>",
         "example.com/ (mailboxes)",
         "example.com/alice/inbox/",
         "example.com/bob/inbox/",
         "example.com/hello/inbox/",
+        "example.com/alice/.seen/<stamp>",
       ],
       "pages": [
         [
@@ -229,11 +289,12 @@ test('a selected address reads only its own prefix; the domain reads every mailb
   r2.lists.length = 0
   const bob = await r2.client().listThreads({ query: 'deliveredto:bob@' })
   if (bob instanceof Error) throw bob
-  expect({ subjects: bob.threads.map((t) => t.subject), prefixes: r2.lists.map((l) => l.prefix) }).toMatchInlineSnapshot(`
+  expect({ subjects: bob.threads.map((t) => t.subject), prefixes: r2.lists.map(prefixOf) }).toMatchInlineSnapshot(`
     {
       "prefixes": [
         "example.com/",
         "example.com/bob/inbox/",
+        "example.com/bob/.seen/<stamp>",
       ],
       "subjects": [
         "To bob@example.com #1",
@@ -251,6 +312,7 @@ test('new mail is sent and filed as the selected mailbox; --from only changes th
   const foreign = await alice.sendMessage({ to: [{ email: 'bob@other.org' }], subject: 'Four', body: 'x', fromEmail: 'me@other.org' })
   // A follow-up to the aliased Sent copy still goes to its recipient, as the mailbox.
   if (aliased instanceof Error) throw aliased
+  expect(await alice.listThreads({ folder: 'sent', query: 'is:unread' })).toMatchObject({ threads: [] })
   const followUp = await alice.sendInThread({ threadId: aliased.threadId, body: 'Ping' })
   if (followUp instanceof Error) throw followUp
   expect({
@@ -394,9 +456,9 @@ test('filtered list reads fixed batches and pages without skipping matches', asy
     {
       "end": null,
       "first": 25,
-      "firstCalls": 10,
+      "firstCalls": 18,
       "second": 5,
-      "secondCalls": 1,
+      "secondCalls": 2,
     }
   `)
 })
@@ -411,7 +473,7 @@ test('a filtered page with no match still returns a token to the rest of the fol
   if (second instanceof Error) throw second
   expect({ first: first.threads.length, hasToken: first.nextPageToken !== null, second: second.threads.map((t) => t.subject), calls: r2.lists.length }).toMatchInlineSnapshot(`
     {
-      "calls": 11,
+      "calls": 12,
       "first": 0,
       "hasToken": true,
       "second": [

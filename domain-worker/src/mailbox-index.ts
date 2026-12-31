@@ -39,14 +39,11 @@ export function planSync({ listed, known, expungedSince, listedAt, full }: {
   return { add, remove }
 }
 
-/**
- * Flags of a message the index sees for the first time. Mail already there when IMAP is turned on
- * counts as read, like in the CLI. Later, only new inbox mail is unread.
- */
-export function discoveredFlags({ folder, firstSync }: { folder: CloudflareFolder; firstSync: boolean }): string[] {
-  if (folder === 'drafts') return [FLAG_DRAFT, FLAG_SEEN]
-  if (folder === 'inbox' && !firstSync) return []
-  return [FLAG_SEEN]
+/** Discovery uses the same delivery default and explicit override as the CLI. */
+export function discoveredFlags({ folder, unread }: { folder: CloudflareFolder; unread: boolean }): string[] {
+  const flags = folder === 'drafts' ? [FLAG_DRAFT] : []
+  if (!unread) flags.push(FLAG_SEEN)
+  return flags
 }
 
 /** Canonical spelling of a storable flag: system flags like \\Seen, keywords as given. Null when not storable. */

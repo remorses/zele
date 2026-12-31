@@ -6,48 +6,18 @@
 // as another provider on the same `user` table, keyed by the same canonical email.
 
 import { env, waitUntil } from 'cloudflare:workers'
-import { drizzle } from 'drizzle-orm/sqlite-proxy'
+import { drizzle, type AnyD1Database } from 'drizzle-orm/d1'
 import { betterAuth } from 'better-auth/minimal'
 import { APIError, createAuthMiddleware } from 'better-auth/api'
 import { bearer, emailOTP } from 'better-auth/plugins'
-import { drizzleAdapter } from 'better-auth-drizzle-adapter'
+import { drizzleAdapter } from '@better-auth/drizzle-adapter/relations-v2'
 import * as schema from './schema.ts'
 import { canonicalGmail } from './email-rules.ts'
 
 export { schema }
 
-// Convert D1 object rows to positional arrays for sqlite-proxy.
-function d1ToRawRows(results: Record<string, unknown>[]) {
-  return results.map((row) => Object.keys(row).map((k) => row[k]))
-}
-
-// TODO: switch to drizzle-orm/d1 once findFirst inside batch() is fixed.
-// https://github.com/drizzle-team/drizzle-orm/issues/2721
-export function getDb(d1: D1Database = env.DB) {
-  return drizzle(
-    async (sql, params, method) => {
-      const stmt = d1.prepare(sql).bind(...params)
-      if (method === 'run') {
-        await stmt.run()
-        return { rows: [] as any[] }
-      }
-      const rows = await stmt.raw()
-      // sqlite-proxy expects a falsy value for `get` with no row.
-      // https://github.com/drizzle-team/drizzle-orm/issues/5461
-      if (method === 'get') return { rows: rows[0] as any }
-      return { rows: rows as any[] }
-    },
-    async (queries) => {
-      const stmts = queries.map((q) => d1.prepare(q.sql).bind(...q.params))
-      const results = await d1.batch(stmts)
-      return results.map((r, i) => {
-        const rows = d1ToRawRows(r.results as Record<string, unknown>[])
-        if (queries[i]!.method === 'get') return { rows: rows[0] as any }
-        return { rows: rows as any[] }
-      })
-    },
-    { schema, relations: schema.relations },
-  )
+export function getDb(d1: AnyD1Database = env.DB) {
+  return drizzle(d1, { relations: schema.relations })
 }
 
 const OTP_PATHS = new Set([
@@ -62,7 +32,7 @@ export function getAuth() {
     // Password reset is not used (OTP only) and would send mail outside the limiter hook.
     disabledPaths: ['/email-otp/request-password-reset', '/forget-password/email-otp', '/email-otp/reset-password'],
     secret: env.BETTER_AUTH_SECRET,
-    database: drizzleAdapter(getDb(), { provider: 'sqlite' }),
+    database: drizzleAdapter(getDb(), { provider: 'sqlite', schema }),
     session: {
       expiresIn: 60 * 60 * 24 * 365,
       updateAge: 60 * 60 * 24,
@@ -117,7 +87,7 @@ async function sendOtpEmail({ email, otp }: { email: string; otp: string }) {
     to: email,
     subject: `zele.sh code: ${otp}`,
     text: `Your zele.sh sign-in code is ${otp}\n\nIt expires in 10 minutes. If you did not request it, ignore this email.\n`,
-  }).catch((err: unknown) => new Error('Failed to send OTP email', { cause: err }))
+  }).catch((err) => new Error('Failed to send OTP email', { cause: err }))
   if (result instanceof Error) console.error(result, result.cause)
 }
 

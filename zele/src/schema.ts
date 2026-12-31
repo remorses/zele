@@ -14,8 +14,9 @@ const isoDate = s.customType<{ data: Date; driverParam: string }>({
   },
   fromDriver(value: unknown): Date {
     if (value instanceof Date) return value
+    if (typeof value === 'bigint') return new Date(Number(value))
     if (typeof value === 'string' || typeof value === 'number') return new Date(value)
-    throw new Error('isoDate expected string, number, or Date', { cause: value })
+    throw new Error('isoDate expected string, number, bigint, or Date', { cause: value })
   },
 })
 

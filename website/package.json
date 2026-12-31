@@ -18,10 +18,10 @@
     "secrets:prod": "sigillo secrets download -c prod --format env | wrangler secret bulk --env=\"\""
   },
   "dependencies": {
+    "@better-auth/drizzle-adapter": "1.7.32",
     "@holocron.so/vite": "0.39.2",
-    "better-auth": "1.7.7",
-    "better-auth-drizzle-adapter": "1.2.1",
-    "drizzle-orm": "1.0.0-beta.22",
+    "better-auth": "1.7.32",
+    "drizzle-orm": "1.0.0-rc.6",
     "postal-mime": "^4.0.4",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
@@ -36,10 +36,10 @@
     "@types/node": "^26.6.4",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
-    "drizzle-kit": "1.0.0-beta.22",
+    "drizzle-kit": "1.0.0-rc.6",
     "typescript": "5.9.3",
     "vite": "^8.2.2",
-    "vitest": "^5.0.3",
+    "vitest": "^4.1.0",
     "wrangler": "^4.148.0"
   }
 }

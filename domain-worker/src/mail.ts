@@ -19,8 +19,8 @@ type MailBucket = {
 /**
  * The email() handler: stores every routed message in the mailbox of its envelope recipient,
  * then forwards it to the domain's forward addresses (`zele domain setup --forward`).
- * Storing comes first and is the only step that may throw: a throw makes the sender retry,
- * so a failed forward is only logged, or the stored copy and the other forwards would repeat.
+ * Nothing after the put may throw: a throw makes the sender retry, which would store and forward
+ * again. So the forward list is read first, and a failed forward is only logged.
  */
 export async function receiveEmail(message: IncomingEmail, env: { MAIL: MailBucket; ZELE_WORKER_VERSION: string }): Promise<void> {
   const domain = message.to.slice(message.to.lastIndexOf('@') + 1).toLowerCase()
@@ -29,19 +29,14 @@ export async function receiveEmail(message: IncomingEmail, env: { MAIL: MailBuck
     message.setReject('Mailbox name too long')
     return
   }
-  const key = messageKey({ domain, mailbox, folder: 'inbox', stamp: newStamp(), get: (name) => message.headers.get(name), envelope: { rt: message.to, mf: message.from } })
+  const record = await env.MAIL.get(forwardKey(domain))
+  const addresses = record ? parseForwardRecord({ domain, text: await record.text() }) : []
+  const key = messageKey({ domain, mailbox, folder: 'inbox', stamp: newStamp(), get: (name) => message.headers.get(name), envelope: { unread: true, rt: message.to, mf: message.from } })
   const raw = await new Response(message.raw).arrayBuffer()
   await env.MAIL.put(key, raw, { httpMetadata: { contentType: 'message/rfc822' }, customMetadata: { v: env.ZELE_WORKER_VERSION } })
 
-  const addresses = await env.MAIL.get(forwardKey(domain))
-    .then(async (record) => (record ? parseForwardRecord({ domain, text: await record.text() }) : []))
-    .catch((cause: unknown) => new Error('forward list read failed', { cause }))
-  if (addresses instanceof Error) {
-    console.error(`${addresses.message} for ${message.to}; the mail is stored but not forwarded`, addresses.cause)
-    return
-  }
   // Cloudflare forwards only to verified Email Routing destination addresses; other ones fail here.
-  const results = await Promise.allSettled(addresses.map((to) => message.forward(to)))
+  const results = await Promise.allSettled(addresses.map(async (to) => message.forward(to)))
   results.forEach((result, i) => {
     if (result.status === 'rejected') console.error(`forward of mail for ${message.to} to ${addresses[i]} failed`, result.reason)
   })

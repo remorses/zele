@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.16.0
+
+1. **Track unread mail on your own domain.** New deliveries start unread. Read flags follow messages across machines, folders and optional IMAP apps. Reading or replying from the CLI leaves the flag unchanged.
+
+   ```bash
+   zele mail list --account hello@example.com --filter 'is:unread'
+   zele mail search 'is:read from:ann' --account hello@example.com
+   zele mail read-mark <thread-id> --account hello@example.com
+   zele mail unread-mark <thread-id> --account hello@example.com
+   ```
+
+   Update zele on each machine and run `zele domain setup example.com` to install Worker v9. Keep `--receive-only` for receive-only domains. Mail delivered before v8 defaults to read. Open your IMAP app to import existing unread flags. Large mailboxes can take several polls.
+
+2. **Watch several folders at once.** Repeat `--folder` to wait for the first match. The result names the folder. Without this option, zele watches the inbox.
+
+   ```bash
+   zele mail watch --folder inbox --folder spam --filter 'subject:verification' --timeout 300
+   ```
+
+3. **Worker update reminders** now use the last version checked on this machine. If another machine upgraded the Worker, run `zele domain status example.com` to refresh it.
+
 ## 0.15.0
 
 1. **IMAP and SMTP for your own domain** — Apple Mail, Thunderbird or a phone can now read and send the mail that `zele domain setup` hosts in your Cloudflare account:
