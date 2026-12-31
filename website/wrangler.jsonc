@@ -51,6 +51,11 @@
     { "pattern": "www.zele.sh", "custom_domain": true }
   ],
 
+  // SPICEFLOW_ASSETS_KV: Spiceflow keeps every build's /assets/ JS and CSS here, so pages
+  // keep working while a deploy spreads and in tabs left open across deploys.
+  // The first wrangler deploy creates it. https://getspiceflow.com/cloudflare-assets
+  "kv_namespaces": [{ "binding": "SPICEFLOW_ASSETS_KV" }],
+
   // ── Preview ─────────────────────────────────────────────────────────
   // Bindings are not inherited; routes are, so preview overrides them.
   "env": {
@@ -86,7 +91,9 @@
       ],
       "vars": { "BETTER_AUTH_URL": "https://preview.zele.sh" },
       "secrets": { "required": ["BETTER_AUTH_SECRET", "ZELE_WEB_CLIENT_SECRET"] },
-      "routes": [{ "pattern": "preview.zele.sh", "custom_domain": true }]
+      "routes": [{ "pattern": "preview.zele.sh", "custom_domain": true }],
+      // Spiceflow asset store, see the top-level binding. Envs do not inherit bindings.
+      "kv_namespaces": [{ "binding": "SPICEFLOW_ASSETS_KV" }]
     }
   }
 }
