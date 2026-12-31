@@ -48,6 +48,7 @@ import {
   listAppPasswords,
   loginCloudflare,
   normalizeForwardAddresses,
+  readForward,
   removeGatewayDomain,
   removeRouting,
   workerHostname,
@@ -172,12 +173,14 @@ async function setupDomain({ out, ctx, domain, address, mode, receiveOnly, forwa
   const savedVersion = await saveWorkerVersion(address)
   if (savedVersion instanceof Error) return savedVersion
 
-  // Before routing, so the first routed mail is already forwarded.
+  // Before routing, so the first routed mail is already forwarded. Without a flag, show the kept list.
   if (forward) {
     out.hint(forward.length > 0 ? `Forwarding received mail to ${forward.join(', ')}...` : 'Turning forwarding off...')
     const written = await writeForward({ cf, accountId: zone.accountId, domain, addresses: forward })
     if (written instanceof Error) return written
   }
+  const forwarding = forward ?? (await readForward({ cf, accountId: zone.accountId, domain }))
+  if (forwarding instanceof Error) return forwarding
 
   out.hint('Setting up Email Sending...')
   const sending = receiveOnly ? 'skipped' : await ensureSending({ cf, zoneId: zone.zoneId, domain })
@@ -195,7 +198,7 @@ async function setupDomain({ out, ctx, domain, address, mode, receiveOnly, forwa
     worker: `${WORKER_NAME} (${worker})`,
     sending,
     receiving: routing.mode === 'catch-all' ? `every address @${domain} (${routing.step})` : `only ${address} (${routing.step})`,
-    ...(forward ? { forward: forward.length > 0 ? forward : 'off' } : {}),
+    forward: forwarding.length > 0 ? forwarding : 'off',
   }
 }
 
@@ -287,6 +290,7 @@ export function registerDomainCommands(cli: ZeleCli) {
       if (options.forward?.length && options.noForward) out.fail(new Error('Pass either --forward or --no-forward, not both.'))
       const forward = options.noForward ? [] : options.forward?.length ? normalizeForwardAddresses({ domain, addresses: options.forward }) : undefined
       if (forward instanceof Error) out.fail(new Error(`--forward: ${forward.message}`))
+      if (options.forward?.length && forward?.length === 0) out.fail(new Error('--forward got no address. To stop forwarding, use --no-forward.'))
 
       const saved = await savedLogin({ out, domain })
       if (!saved && !ctx.daemon.isDaemon) {

@@ -59,7 +59,7 @@ test('gateway API flow', async () => {
   expect((await worker.fetch(new Request('https://x/rpc', { method: 'POST', headers: basic('short'), body: '{"op":"folders"}' }))).status).toBe(401)
   const spaced = await worker.fetch(new Request('https://x/rpc', { method: 'POST', headers: basic(generated.password.toUpperCase().replaceAll('-', ' ')), body: '{"op":"folders"}' }))
   expect(spaced.status).toBe(200)
-  expect(spaced.headers.get('x-zele-worker')).toBe('10')
+  expect(spaced.headers.get('x-zele-worker')).toBe('11')
 
   // New deliveries stay unread even before the first IMAP sync.
   const first = await rpc({ op: 'folders' })

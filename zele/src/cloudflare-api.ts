@@ -66,7 +66,7 @@ const BUCKET_MARKER_KEY = '.zele'
  * Bump only when WORKER_JS changes (domain-worker/ builds it). Setup redeploys older Workers and
  * refuses to downgrade newer ones. Keep ZELE_WORKER_VERSION in domain-worker/wrangler.jsonc the same.
  */
-export const WORKER_VERSION = 10
+export const WORKER_VERSION = 11
 const WORKER_VERSION_BINDING = 'ZELE_WORKER_VERSION'
 
 /** Hint when this zele has a newer Worker than the one saved for the domain. No Cloudflare request. */
@@ -393,6 +393,8 @@ export async function ensureWorker({ cf, accountId, domain, imap: requestedImap 
   form.append('metadata', new Blob([JSON.stringify({
     main_module: 'worker.js',
     compatibility_date: WORKER_COMPATIBILITY_DATE,
+    // Workers Logs, so failed forwards (logged by email()) show in the dashboard.
+    observability: { enabled: true },
     bindings: [
       { type: 'r2_bucket', name: 'MAIL', bucket_name: BUCKET_NAME },
       { type: 'plain_text', name: WORKER_VERSION_BINDING, text: String(WORKER_VERSION) },
