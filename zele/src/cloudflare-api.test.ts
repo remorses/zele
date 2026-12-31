@@ -57,7 +57,7 @@ test('Worker key and CLI key index agree, and decode to the list and envelope fi
   expect(put!.options).toMatchInlineSnapshot(`
     {
       "customMetadata": {
-        "v": "8",
+        "v": "10",
       },
       "httpMetadata": {
         "contentType": "message/rfc822",
@@ -72,6 +72,7 @@ test('Worker key and CLI key index agree, and decode to the list and envelope fi
       "rt": "Support@Agents.Example",
       "s": "Order #42 ready",
       "t": "support@agents.example",
+      "u": 1,
     }
   `)
 
@@ -84,7 +85,7 @@ test('Worker key and CLI key index agree, and decode to the list and envelope fi
     '',
     'body',
   ].join('\r\n')
-  const cliKey = messageKey({ domain: 'agents.example', mailbox: 'support', folder: 'inbox', stamp: parsed.stamp, get: rawHeaderGetter(raw), envelope: { rt: 'Support@Agents.Example', mf: 'bounce@sender.example' } })
+  const cliKey = messageKey({ domain: 'agents.example', mailbox: 'support', folder: 'inbox', stamp: parsed.stamp, get: rawHeaderGetter(raw), envelope: { unread: true, rt: 'Support@Agents.Example', mf: 'bounce@sender.example' } })
   expect(cliKey).toBe(put!.key)
 })
 
@@ -171,6 +172,7 @@ test('long headers are cut so the key stays under the R2 limit', async () => {
         "rt",
         "mf",
         "s",
+        "u",
       ],
       "mf": true,
       "rt": true,
@@ -189,6 +191,7 @@ test('long headers are cut so the key stays under the R2 limit', async () => {
       "bytes": true,
       "kept": [
         "mf",
+        "u",
       ],
     }
   `)

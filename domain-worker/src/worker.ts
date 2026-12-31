@@ -21,13 +21,16 @@ import {
   parseAppPassword,
   parseObjectKey,
   rawHeaderGetter,
+  seenBody,
+  seenPrefix,
+  unreadFromSize,
   stampPrefix,
   type AppPasswordRecord,
   type CloudflareFolder,
 } from '../../zele/src/mail-keys.ts'
 import { deliveryNotice, prepareOutgoing, receiveEmail, type FailedRecipient } from './mail.ts'
 import type { Mailbox, Scope } from './mailbox.ts'
-import { normalizeFlag } from './mailbox-index.ts'
+import { FLAG_SEEN, applyFlags, normalizeFlag } from './mailbox-index.ts'
 
 export { Mailbox } from './mailbox.ts'
 
@@ -35,7 +38,7 @@ export { Mailbox } from './mailbox.ts'
 const MAX_MESSAGE_BYTES = 25 * 1024 * 1024
 const MAX_RECIPIENTS = 50
 const MAX_UIDS = 5000
-/** A move is three R2 calls per message. Free accounts allow 1000 calls to Cloudflare services per request. */
+/** A move or copy uses up to five R2 calls per message. Free accounts allow 1000 calls to Cloudflare services per request. */
 const MAX_MOVE_UIDS = 100
 /** R2 deletes up to 1000 keys in one call. */
 const MAX_EXPUNGE_UIDS = 1000
@@ -184,7 +187,13 @@ async function rpc({ request, env, session }: { request: Request; env: Env; sess
     const flags = flagList(body.flags)
     const mode = body.mode
     if (!uids || !flags || (mode !== 'add' && mode !== 'remove' && mode !== 'replace')) return bad(`flags needs uids (1 to ${MAX_UIDS}), mode add|remove|replace and a flags list`)
-    return json({ folder: await stub.flags({ folder, uids, mode, flags }) })
+    // Each Seen write needs an R2 PUT. Bound subrequests per Durable Object invocation.
+    const batchSize = mode === 'replace' || flags.some((flag) => normalizeFlag(flag) === FLAG_SEEN) ? 250 : MAX_UIDS
+    let updated = await stub.flags({ scope, folder, uids: uids.slice(0, batchSize), mode, flags })
+    for (let i = batchSize; i < uids.length; i += batchSize) {
+      updated = await stub.flags({ scope, folder, uids: uids.slice(i, i + batchSize), mode, flags })
+    }
+    return json({ folder: updated })
   }
 
   if (body.op === 'move') {
@@ -202,7 +211,15 @@ async function rpc({ request, env, session }: { request: Request; env: Env; sess
     if (uids === null) return bad(`expunge takes at most ${MAX_EXPUNGE_UIDS} uids per call`)
     // R2 first: a crash after it leaves index rows without a message, which the next full sync removes.
     const doomed = await stub.locateDeleted({ folder, uids, limit: MAX_EXPUNGE_UIDS })
-    if (doomed.length > 0) await env.MAIL.delete(doomed.map((row) => row.key))
+    if (doomed.length > 0) {
+      await env.MAIL.delete(doomed.map((row) => row.key))
+      // Keep each cleanup below the R2 subrequest limit, including requests from older gateways.
+      const batchSize = 100
+      for (let i = 0; i < doomed.length; i += batchSize) {
+        const keys = doomed.slice(i, i + batchSize).map((row) => row.key)
+        await stub.cleanupMarks({ scope, folder, keys })
+      }
+    }
     return json({ gone: await stub.remove({ folder, uids: doomed.map((row) => row.uid) }) })
   }
 
@@ -223,11 +240,18 @@ async function move({ env, session, folder, to, uids, copy }: { env: Env; sessio
     if (!parsed || !object) continue
     const stamp = copy ? row.stamp.slice(0, row.stamp.indexOf('-') + 1) + crypto.randomUUID().slice(0, 8) : row.stamp
     const key = stampPrefix({ ...scope, folder: to, stamp }) + parsed.index
+    // A CLI mark can be newer than the source UID's last snapshot.
+    const prefix = seenPrefix(scope)
+    const marker = await env.MAIL.head(prefix + row.stamp)
+    const unread = unreadFromSize(marker?.size) ?? !row.flags.includes(FLAG_SEEN)
+    const flags = applyFlags({ current: row.flags, mode: unread ? 'remove' : 'add', flags: [FLAG_SEEN] })
+    if (copy) await env.MAIL.put(prefix + stamp, seenBody(unread))
+    if (!copy && !marker && unread) await env.MAIL.put(prefix + stamp, seenBody(true), { onlyIf: { etagDoesNotMatch: '*' } })
     await env.MAIL.put(key, object.body, { httpMetadata: object.httpMetadata, customMetadata: object.customMetadata })
     if (!copy) await env.MAIL.delete(row.key)
-    items.push({ uid: row.uid, item: { stamp, key, size: object.size }, flags: row.flags })
+    items.push({ uid: row.uid, item: { stamp, key, size: object.size }, flags })
   }
-  return stub.transfer({ folder, to, items, copy })
+  return stub.transfer({ scope, folder, to, items, copy })
 }
 
 // ── Message bytes ──
@@ -296,10 +320,11 @@ async function append({ request, url, env, session, folder }: { request: Request
   const stamp = newStamp(Math.min(time, Date.now()))
   const get = rawHeaderGetter(new TextDecoder().decode(raw.subarray(0, HEADER_SCAN_BYTES)))
   // Sent copies carry our own address as envelope sender, like the copies the CLI files.
-  const envelope = folder === 'sent' ? { mf: session.address } : {}
+  const normalized = flags.flatMap((flag) => normalizeFlag(flag) ?? [])
+  const envelope = { mf: folder === 'sent' ? session.address : undefined, unread: !normalized.includes(FLAG_SEEN) }
   const key = messageKey({ ...session.scope, folder, stamp, get, envelope })
   await env.MAIL.put(key, raw, { httpMetadata: { contentType: 'message/rfc822' }, customMetadata: { v: env.ZELE_WORKER_VERSION } })
-  return json(await session.stub.add({ folder, item: { stamp, key, size: raw.byteLength }, flags: flags.flatMap((flag) => normalizeFlag(flag) ?? []) }))
+  return json(await session.stub.add({ folder, item: { stamp, key, size: raw.byteLength }, flags: normalized }))
 }
 
 /**
@@ -385,7 +410,7 @@ async function deliver({ env, session, from, recipients, outgoing }: { env: Env;
 /** Stores the delivery notice as new inbox mail. The next poll of a mail app shows it, unread. */
 async function fileNotice({ env, session, outgoing, accepted, refused, unknown }: { env: Env; session: Session; outgoing: Outgoing; accepted: string[]; refused: FailedRecipient[]; unknown: string[] }) {
   const notice = deliveryNotice({ address: session.address, domain: session.scope.domain, subject: outgoing.subject, messageId: outgoing.messageId, accepted, refused, unknown, now: new Date() })
-  const key = messageKey({ ...session.scope, folder: 'inbox', stamp: newStamp(), get: (name) => notice.headers[name], envelope: { rt: session.address } })
+  const key = messageKey({ ...session.scope, folder: 'inbox', stamp: newStamp(), get: (name) => notice.headers[name], envelope: { unread: true, rt: session.address } })
   await env.MAIL.put(key, notice.raw, { httpMetadata: { contentType: 'message/rfc822' }, customMetadata: { v: env.ZELE_WORKER_VERSION } })
 }
 

@@ -29,7 +29,7 @@ export async function receiveEmail(message: IncomingEmail, env: { MAIL: MailBuck
     message.setReject('Mailbox name too long')
     return
   }
-  const key = messageKey({ domain, mailbox, folder: 'inbox', stamp: newStamp(), get: (name) => message.headers.get(name), envelope: { rt: message.to, mf: message.from } })
+  const key = messageKey({ domain, mailbox, folder: 'inbox', stamp: newStamp(), get: (name) => message.headers.get(name), envelope: { unread: true, rt: message.to, mf: message.from } })
   const raw = await new Response(message.raw).arrayBuffer()
   await env.MAIL.put(key, raw, { httpMetadata: { contentType: 'message/rfc822' }, customMetadata: { v: env.ZELE_WORKER_VERSION } })
 

@@ -56,7 +56,8 @@ const ERROR_BODY_LIMIT: usize = 16 << 10;
 /// A selected folder larger than this is refused rather than held in memory: `mailbox::MSG_BYTES` each.
 pub const MAX_FOLDER_MESSAGES: usize = 100_000;
 /// Most uids the Worker takes in one call of each op.
-const FLAGS_BATCH: usize = 5000;
+// Seen changes write one R2 object per UID. Keep each request within RPC_TIMEOUT.
+const FLAGS_BATCH: usize = 250;
 const MOVE_BATCH: usize = 100;
 const EXPUNGE_BATCH: usize = 1000;
 const APP_PASSWORD_CHARS: usize = 32;

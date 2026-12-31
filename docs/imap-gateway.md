@@ -132,8 +132,15 @@ POST /submit?from=<address>&to=<address>&to=...       body: raw MIME    → { ac
   `Message-ID` when there is none.
 - **No Sent copy is filed by `submit`.** Mail apps save their own copy with IMAP APPEND to `Sent`; a second
   copy would be a duplicate.
-- `append` to `sent` is a normal append. New mail found in `inbox` after the first index build is unread;
-  everything else found in R2 counts as read.
+- `append` respects the supplied `\\Seen` flag. Worker v8 stores the initial unread bit in the key index (`u: 1`).
+  Deliveries start unread, including before the first sync. Legacy keys and CLI Sent copies default to read.
+- STORE and the CLI overwrite `<domain>/<mailbox>/.seen/<stamp>` with `read` or `unread`. Polls list those
+  objects across all folders, including stamps outside the newest 50. Changes update unseen counts and modseq.
+  Worker v9 rotates through 250 marks per folder per poll. Full syncs read every mark. STORE, transfer
+  completion and polling run in order per mailbox. The gateway sends up to 250 UIDs per STORE request.
+  Moves keep the stamp. Copies get independent flags. Expunge retains the marker if another folder still has the message.
+- On upgrade, each poll exports up to 50 unseen rows from the old index with a conditional PUT.
+  A CLI mark already in R2 wins. The Durable Object keeps the import cursor in its own KV storage.
 - Maximum message size: 25 MiB (`413 too_large`).
 
 ## Errors

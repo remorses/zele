@@ -39,7 +39,7 @@ import { isGmailId } from './gmail-link.js'
 import { ImapSmtpClient, createImapConnection, imapTlsOptions, tlsSocketOptions } from './imap-smtp-client.js'
 import { DEFAULT_ZELE_API_URL, ZeleShApi, ZeleShClient, resolveZeleApiUrl } from './zele-sh-client.js'
 import { CloudflareMailClient, type CloudflareAccess } from './cloudflare-client.js'
-import { createCloudflare, refreshCloudflareTokens, tokensExpired, type CloudflareAccountTokens } from './cloudflare-api.js'
+import { WORKER_VERSION, createCloudflare, refreshCloudflareTokens, tokensExpired, type CloudflareAccountTokens } from './cloudflare-api.js'
 import {
   createPkce,
   exchangeZeleShGoogleCode,
@@ -1342,6 +1342,13 @@ export async function saveCloudflareAccount({ email, tokens }: { email: string; 
   })
 }
 
+/** Records that the Worker of this account runs this zele's WORKER_VERSION. Reads the row again: tokens may have rotated. */
+export async function saveWorkerVersion(email: string) {
+  const tokens = readCloudflareTokens(email)
+  if (!tokens) return
+  return saveCloudflareAccount({ email, tokens: { ...tokens, workerVersion: WORKER_VERSION } })
+}
+
 /** Custom-domain accounts on this machine. */
 export function listCloudflareAccounts(): Array<{ email: string; tokens: CloudflareAccountTokens }> {
   const rows = getDb().query.account.findMany({ where: { appId: CLOUDFLARE_APP_ID } }).sync()
@@ -1408,6 +1415,6 @@ async function loadCloudflareAccess(account: AccountId) {
   const tokens = await freshCloudflareTokens(account.email)
   if (tokens instanceof Error) return tokens
   const cf = await createCloudflare({ accessToken: tokens.accessToken })
-  const access: CloudflareAccess = { cf, accountId: tokens.accountId, domain: tokens.domain }
+  const access: CloudflareAccess = { cf, accountId: tokens.accountId, domain: tokens.domain, workerVersion: tokens.workerVersion }
   return access
 }

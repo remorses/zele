@@ -3,9 +3,12 @@
 
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { DatabaseSync } from 'node:sqlite'
+import { drizzle } from 'drizzle-orm/node-sqlite'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { createGoogleAuth, pickThreadClient, selectAccounts, type AccountId, type AccountType } from './auth.js'
 import { ApiError, AuthError } from './api-utils.js'
+import * as schema from './schema.js'
 
 const THREAD_A = '1a1f5b5220d25d49'
 const THREAD_B = '16426a350b26c600'
@@ -175,4 +178,32 @@ describe('createGoogleAuth for the zele.sh client', () => {
     const result = await auth.getAccessToken().catch((err: unknown) => err)
     expect(result instanceof AuthError && result.message).toMatchInlineSnapshot(`"Authentication failed for me@example.com: Google sign-in expired or was revoked. Run: zele login"`)
   })
+})
+
+test('isoDate reads legacy integer DATETIME rows under node:sqlite setReadBigInts', () => {
+  const sqlite = new DatabaseSync(':memory:')
+  try {
+    sqlite.exec(
+      `CREATE TABLE "ZeleShSession" ("apiUrl" TEXT PRIMARY KEY NOT NULL, "ownerEmail" TEXT NOT NULL, "token" TEXT NOT NULL, "createdAt" DATETIME NOT NULL)`,
+    )
+    const epochMs = 1735000000000
+    const iso = '2026-12-24T12:00:00.000Z'
+    sqlite
+      .prepare(`INSERT INTO "ZeleShSession" ("apiUrl", "ownerEmail", "token", "createdAt") VALUES (?, ?, ?, ?)`)
+      .run('https://legacy.zele.sh', 'legacy@gmail.com', 'tok-1', epochMs)
+    sqlite
+      .prepare(`INSERT INTO "ZeleShSession" ("apiUrl", "ownerEmail", "token", "createdAt") VALUES (?, ?, ?, ?)`)
+      .run('https://iso.zele.sh', 'iso@gmail.com', 'tok-2', iso)
+
+    const db = drizzle({ client: sqlite, relations: schema.relations })
+    const legacyRow = db.query.zeleShSession.findFirst({ where: { apiUrl: 'https://legacy.zele.sh' } }).sync()
+    const isoRow = db.query.zeleShSession.findFirst({ where: { apiUrl: 'https://iso.zele.sh' } }).sync()
+
+    expect(legacyRow?.createdAt).toBeInstanceOf(Date)
+    expect(legacyRow?.createdAt.getTime()).toBe(epochMs)
+    expect(isoRow?.createdAt).toBeInstanceOf(Date)
+    expect(isoRow?.createdAt.toISOString()).toBe(iso)
+  } finally {
+    sqlite.close()
+  }
 })
