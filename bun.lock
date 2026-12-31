@@ -53,7 +53,7 @@
     },
     "zele": {
       "name": "zele",
-      "version": "0.16.0",
+      "version": "0.17.0",
       "bin": "./dist/cli.js",
       "dependencies": {
         "@clack/prompts": "^1.2.0",
