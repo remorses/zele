@@ -588,22 +588,31 @@ function sendsToWorker(actions: RoutingAction[] | undefined): boolean {
 }
 
 /**
- * How to move a rule that sends mail elsewhere to zele by hand. Setup never takes it over:
- * an old Worker can do more than forward (webhooks, auto-replies), which would silently stop.
+ * cf CLI commands that move a rule that sends mail elsewhere to zele, and back. Setup never
+ * takes it over: an old Worker can do more than forward (webhooks, auto-replies), which would silently stop.
  */
-export function takeoverHint({ zoneName, domain, rule, actions }: { zoneName: string; domain: string; rule: string; actions: RoutingAction[] | undefined }): string {
+export function takeoverHint({ zoneName, domain, rule, actions }: {
+  zoneName: string
+  domain: string
+  rule: { catchAll: true } | { id: string; address: string }
+  actions: RoutingAction[] | undefined
+}): string {
   const workers = (actions ?? []).filter((a) => a.type === 'worker').flatMap((a) => a.value ?? [])
   const forwards = (actions ?? []).filter((a) => a.type === 'forward').flatMap((a) => a.value ?? [])
   const target = workers.length > 0 ? `the Worker ${workers.join(', ')}` : forwards.length > 0 ? forwards.join(', ') : 'another destination'
+  const matchers = 'catchAll' in rule ? [{ type: 'all' }] : [{ type: 'literal', field: 'to', value: rule.address }]
+  const update = 'catchAll' in rule ? 'cf email-routing rules catch-all update' : `cf email-routing rules update ${rule.id}`
+  const command = (to: RoutingAction[]) => `${update} --zone ${zoneName} --enabled --matchers '${JSON.stringify(matchers)}' --actions '${JSON.stringify(to)}'`
   // Forward targets become --forward, so those inboxes keep getting every mail.
   const forwardFlags = forwards.map((f) => ` --forward ${f}`).join('')
-  const steps = [
-    `It sends mail to ${target}.`,
-    `To move it to zele: in the Cloudflare dashboard open ${zoneName} > Email > Email Routing > Routing rules, edit ${rule}, set the action to "Send to a Worker" > ${WORKER_NAME}, save, then run: zele domain setup ${domain}${forwardFlags}.`,
-    'Edit the rule instead of deleting it, so no mail bounces in between.',
+  const lines = [
+    `It sends mail to ${target}. To move it to zele, update the rule with the Cloudflare CLI (npm i -g cf). Update the rule, do not delete it, so no mail bounces in between. Then run setup again:`,
+    `  ${command([{ type: 'worker', value: [WORKER_NAME] }])}`,
+    `  zele domain setup ${domain}${forwardFlags}`,
   ]
-  if (workers.length > 0) steps.push(`Check first that ${workers.join(', ')} does nothing else you need, like webhooks or auto-replies; it stops getting this mail. To undo, set the action back to it.`)
-  return steps.join(' ')
+  if (workers.length > 0) lines.push(`Check first that ${workers.join(', ')} does nothing else you need, like webhooks or auto-replies: it stops getting this mail.`)
+  if (actions?.length) lines.push(`To undo: ${command(actions.map((a) => ({ type: a.type, value: a.value })))}`)
+  return lines.join('\n')
 }
 
 function matchesAddress(matchers: RoutingMatcher[] | undefined, address: string): boolean {
@@ -686,7 +695,7 @@ export async function ensureRouting({ cf, zoneId, zoneName, domain, mode: reques
     if (usedElsewhere) {
       return new CloudflareConflictError({
         resource: `The Email Routing catch-all of ${domain}`,
-        hint: `${takeoverHint({ zoneName, domain, rule: 'the catch-all rule', actions: current.actions })} Or keep it and route only one address to zele: zele domain setup ${domain} --no-catch-all --address <name>.`,
+        hint: `${takeoverHint({ zoneName, domain, rule: { catchAll: true }, actions: current.actions })}\nOr keep it and route only one address to zele: zele domain setup ${domain} --no-catch-all --address <name>`,
       })
     }
     const updated = await cfCall({
@@ -704,7 +713,7 @@ export async function ensureRouting({ cf, zoneId, zoneName, domain, mode: reques
   if (foreign) {
     return new CloudflareConflictError({
       resource: `An Email Routing rule for ${address}`,
-      hint: `${takeoverHint({ zoneName, domain, rule: `the rule for ${address}`, actions: foreign.actions })} Or pick another --address.`,
+      hint: `${takeoverHint({ zoneName, domain, rule: { id: foreign.id ?? '<rule-id>', address }, actions: foreign.actions })}\nOr pick another --address.`,
     })
   }
   const ours = forAddress.find((r) => sendsToWorker(r.actions))
