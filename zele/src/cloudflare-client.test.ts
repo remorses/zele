@@ -103,10 +103,11 @@ async function deliver(r2: FakeR2, { rcpt, mailFrom, headers, at }: { rcpt: stri
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(at)
   await receiveEmail(
-    { from: mailFrom, to: rcpt, headers: new Headers(headers), raw: new Response(raw).body!, setReject: () => {} },
+    { from: mailFrom, to: rcpt, headers: new Headers(headers), raw: new Response(raw).body!, setReject: () => {}, forward: async () => {} },
     {
       ZELE_WORKER_VERSION: String(WORKER_VERSION),
       MAIL: {
+        get: async () => null,
         put: async (key: string, body: ArrayBuffer, options: { customMetadata?: Record<string, string> }) => {
           r2.objects.set(key, { body: new Uint8Array(body), customMetadata: options.customMetadata })
         },

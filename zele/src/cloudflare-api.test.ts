@@ -6,17 +6,40 @@ import { DatabaseSync } from 'node:sqlite'
 import { promisify } from 'node:util'
 import { expect, test } from 'vitest'
 import { receiveEmail } from '../../domain-worker/src/mail.ts'
-import { WORKER_VERSION, appPasswordKey, decodeKeyIndex, generateAppPassword, hashAppSecret, parseAppPassword, parseAppPasswordKey, decodeMailbox, encodeMailbox, mailProviderConflict, messageKey, parseObjectKey, parseThreadId, pickRoutingMode, rawHeaderGetter, stampTime } from './cloudflare-api.js'
+import { WORKER_VERSION, appPasswordKey, forwardKey, normalizeForwardAddresses, decodeKeyIndex, generateAppPassword, hashAppSecret, parseAppPassword, parseAppPasswordKey, decodeMailbox, encodeMailbox, mailProviderConflict, messageKey, parseObjectKey, parseThreadId, pickRoutingMode, rawHeaderGetter, stampTime } from './cloudflare-api.js'
 
 // The Worker and the CLI must write the same key index, or list output differs by folder.
-async function runWorker({ to, from = 'bounce@sender.example', headers }: { to: string; from?: string; headers: Record<string, string> }) {
+async function runWorker({ to, from = 'bounce@sender.example', headers, stored = {}, failForward = [] }: {
+  to: string
+  from?: string
+  headers: Record<string, string>
+  stored?: Record<string, string>
+  failForward?: string[]
+}) {
   const puts: Array<{ key: string; options: unknown }> = []
   const rejects: string[] = []
+  const forwarded: string[] = []
   await receiveEmail(
-    { from, to, headers: new Headers(headers), raw: new Response('Subject: x\r\n\r\nbody').body!, setReject: (reason: string) => rejects.push(reason) },
-    { ZELE_WORKER_VERSION: String(WORKER_VERSION), MAIL: { put: async (key: string, _raw: ArrayBuffer, options: unknown) => puts.push({ key, options }) } },
+    {
+      from,
+      to,
+      headers: new Headers(headers),
+      raw: new Response('Subject: x\r\n\r\nbody').body!,
+      setReject: (reason: string) => rejects.push(reason),
+      forward: async (rcptTo: string) => {
+        if (failForward.includes(rcptTo)) throw new Error('destination address not verified')
+        forwarded.push(rcptTo)
+      },
+    },
+    {
+      ZELE_WORKER_VERSION: String(WORKER_VERSION),
+      MAIL: {
+        put: async (key: string, _raw: ArrayBuffer, options: unknown) => puts.push({ key, options }),
+        get: async (key: string) => (key in stored ? { text: async () => stored[key]! } : null),
+      },
+    },
   )
-  return Object.assign(puts, { rejects })
+  return Object.assign(puts, { rejects, forwarded })
 }
 
 test('Worker key and CLI key index agree, and decode to the list and envelope fields', async () => {
@@ -34,7 +57,7 @@ test('Worker key and CLI key index agree, and decode to the list and envelope fi
   expect(put!.options).toMatchInlineSnapshot(`
     {
       "customMetadata": {
-        "v": "7",
+        "v": "8",
       },
       "httpMetadata": {
         "contentType": "message/rfc822",
@@ -290,4 +313,44 @@ test('app passwords: generate, parse what a person types, and key round trip', a
 test('the Worker bundle is up to date with domain-worker/src', async () => {
   const check = await promisify(execFile)('bun', ['scripts/build.ts', '--check'], { cwd: path.resolve(import.meta.dirname, '../../domain-worker') })
   expect(check.stdout).toContain('up to date')
+})
+
+test('Worker stores first, then forwards to the domain list; a failed forward does not throw', async () => {
+  const stored = { [forwardKey('example.com')]: JSON.stringify({ v: 1, to: ['ann@gmail.com', 'unverified@example.org'] }) }
+  const result = await runWorker({ to: 'redazione@example.com', headers: { subject: 'hi' }, stored, failForward: ['unverified@example.org'] })
+  expect({ stored: result.length, forwarded: result.forwarded }).toEqual({ stored: 1, forwarded: ['ann@gmail.com'] })
+  // No record, a malformed one, or one that would loop back to the domain: stored, never forwarded.
+  expect((await runWorker({ to: 'a@example.com', headers: {} })).forwarded).toEqual([])
+  const malformed = ['{nope', 'null', { v: 1, to: ['loop@example.com'] }, { v: 1, to: ['alice@example.org', null] }, { v: 2, to: ['alice@example.org'] }]
+  for (const text of malformed.map((m) => (typeof m === 'string' ? m : JSON.stringify(m)))) {
+    const run = await runWorker({ to: 'a@example.com', headers: {}, stored: { [forwardKey('example.com')]: text } })
+    expect({ stored: run.length, forwarded: run.forwarded }).toEqual({ stored: 1, forwarded: [] })
+  }
+})
+
+test('forward addresses: split commas, dedupe, refuse loops and bad addresses', () => {
+  const run = (addresses: string[]) => {
+    const result = normalizeForwardAddresses({ domain: 'example.com', addresses })
+    return result instanceof Error ? result.message : result
+  }
+  expect([
+    run(['Ann@Gmail.com, bob@outlook.com', 'ann@gmail.com']),
+    run(['hello@example.com']),
+    run(['sub@mail.example.com']),
+    run(['not an address']),
+    run([]),
+  ]).toMatchInlineSnapshot(`
+    [
+      [
+        "ann@gmail.com",
+        "bob@outlook.com",
+      ],
+      "hello@example.com is on example.com: forwarding to it would loop. Forward to an address on another domain.",
+      [
+        "sub@mail.example.com",
+      ],
+      ""not an address" is not an email address",
+      [],
+    ]
+  `)
 })

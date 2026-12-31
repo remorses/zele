@@ -58,6 +58,17 @@ zele mail list --account tommy@example.com
 
 **`--no-catch-all` creates or enables the selected address rule** and disables zele's apex catch-all. It does not delete other literal rules. Previous address rules can remain after you change `--address`. Manage unwanted rules in Cloudflare. To switch back, run `zele domain setup example.com --catch-all`.
 
+## Forward to other inboxes
+
+**Keep reading mail where you already do.** `--forward` makes the Worker forward every received mail to addresses on other domains, after it stores the mail in R2:
+
+```bash
+zele domain setup example.com --forward me@gmail.com --forward team@outlook.com
+zele domain setup example.com --no-forward
+```
+
+Cloudflare forwards only to **verified destination addresses** of your account. Add each one once in the dashboard (Email > Email Routing > Destination addresses) and click the link Cloudflare emails it. A forward to an unverified address fails; the mail is still stored and the other forwards still go out. The list lives in R2 at `.zele-forward/<domain>`, and the Worker reads it for every mail, so changes apply at once. Addresses on the domain itself are refused, because they would loop. `zele domain status` shows the list.
+
 ## Where your mail goes
 
 **No zele-operated mail proxy or storage receives your mailbox contents.** The CLI calls Cloudflare directly. We, the zele creators, do not receive or see your custom-domain emails through this architecture.
@@ -75,7 +86,7 @@ All Cloudflare mail resources above belong to your Cloudflare account.
 zele.sh is not a mail proxy, storage service, or OAuth token relay for this feature.
 ```
 
-**The Worker receives mail while your computer is off.** Its only handler is `email()`, which writes raw messages to R2. It has no mailbox HTTP API or shared secret. Sending does not pass through the Worker. The CLI builds MIME and calls Cloudflare's `send_raw` API, then saves a Sent copy in R2.
+**The Worker receives mail while your computer is off.** Its only handler is `email()`, which writes raw messages to R2 and then sends the [forward](#forward-to-other-inboxes) copies. It has no mailbox HTTP API or shared secret. Sending does not pass through the Worker. The CLI builds MIME and calls Cloudflare's `send_raw` API, then saves a Sent copy in R2.
 
 **Mail does leave Cloudflare.** External senders and recipients exchange it with Cloudflare. The CLI downloads messages to your computer and parses them locally. Attachments you save remain on disk. A terminal, script, or AI agent that runs zele can retain its output under its own rules. This is not end-to-end encryption.
 

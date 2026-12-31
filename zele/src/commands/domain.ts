@@ -46,9 +46,11 @@ import {
   gatewayEnabled,
   listAppPasswords,
   loginCloudflare,
+  normalizeForwardAddresses,
   removeGatewayDomain,
   removeRouting,
   workerHostname,
+  writeForward,
   type CloudflareAccountTokens,
   type CloudflareTokens,
   type RoutingMode,
@@ -123,13 +125,15 @@ function browserLogin({ domain, ctx }: { domain: string; ctx: GokeExecutionConte
  * Login, then the idempotent Cloudflare steps. Returns errors instead of printing them,
  * so the caller can record a failure that a detached run cannot show.
  */
-async function setupDomain({ out, ctx, domain, address, mode, receiveOnly, saved }: {
+async function setupDomain({ out, ctx, domain, address, mode, receiveOnly, forward, saved }: {
   out: Output
   ctx: GokeExecutionContext
   domain: string
   address: string
   mode: RoutingMode | undefined
   receiveOnly: boolean
+  /** New forward addresses, [] to turn forwarding off, undefined to keep the current ones. */
+  forward: string[] | undefined
   saved: CloudflareTokens | null
 }) {
   // Before login and every Cloudflare change, also on reruns: a saved account does not prove who owns the MX records.
@@ -165,6 +169,13 @@ async function setupDomain({ out, ctx, domain, address, mode, receiveOnly, saved
   const worker = await ensureWorker({ cf, accountId: zone.accountId, domain })
   if (worker instanceof Error) return worker
 
+  // Before routing, so the first routed mail is already forwarded.
+  if (forward) {
+    out.hint(forward.length > 0 ? `Forwarding received mail to ${forward.join(', ')}...` : 'Turning forwarding off...')
+    const written = await writeForward({ cf, accountId: zone.accountId, domain, addresses: forward })
+    if (written instanceof Error) return written
+  }
+
   out.hint('Setting up Email Sending...')
   const sending = receiveOnly ? 'skipped' : await ensureSending({ cf, zoneId: zone.zoneId, domain })
   if (sending instanceof Error) return sending
@@ -181,6 +192,7 @@ async function setupDomain({ out, ctx, domain, address, mode, receiveOnly, saved
     worker: `${WORKER_NAME} (${worker})`,
     sending,
     receiving: routing.mode === 'catch-all' ? `every address @${domain} (${routing.step})` : `only ${address} (${routing.step})`,
+    ...(forward ? { forward: forward.length > 0 ? forward : 'off' } : {}),
   }
 }
 
@@ -251,10 +263,13 @@ export function registerDomainCommands(cli: ZeleCli) {
     .option('--catch-all', 'Route every address at the zone apex to zele. Needed only to switch back from address-only routing')
     .option('--no-catch-all', 'Use address-only routing for `--address`; disable zele\'s apex catch-all, leaving other literal rules unchanged')
     .option('--receive-only', 'Skip Email Sending onboarding, not sending permissions or existing setup. Workers Free sends only to verified addresses')
+    .option('--forward <address>', z.array(z.string()).describe('Also forward every received mail to this address on another domain, after storing it. Repeatable: --forward a@gmail.com --forward b@outlook.com. Replaces the current list; reruns without it keep the list. Each address must be a verified Email Routing destination address in Cloudflare'))
+    .option('--no-forward', 'Stop forwarding received mail. Stored mail is not affected')
     .example('zele domain setup example.com')
     .example('zele domain setup example.com --address tommy')
     .example('zele domain setup mail.example.com --no-catch-all --address support')
     .example('zele domain setup example.com --receive-only')
+    .example('zele domain setup example.com --forward me@gmail.com --forward team@outlook.com')
     .action(async (domainArg, options, ctx) => {
       const out: Output = createOutput(ctx)
       const domain = normalizeDomain(out, domainArg)
@@ -265,6 +280,10 @@ export function registerDomainCommands(cli: ZeleCli) {
       if (!z.email().safeParse(address).success || !address.endsWith(`@${domain}`)) {
         out.fail(new Error(`--address must be a valid email address on ${domain}. Run: zele domain setup ${domain} --address hello`))
       }
+
+      if (options.forward?.length && options.noForward) out.fail(new Error('Pass either --forward or --no-forward, not both.'))
+      const forward = options.noForward ? [] : options.forward?.length ? normalizeForwardAddresses({ domain, addresses: options.forward }) : undefined
+      if (forward instanceof Error) out.fail(new Error(`--forward: ${forward.message}`))
 
       const saved = await savedLogin({ out, domain })
       if (!saved && !ctx.daemon.isDaemon) {
@@ -277,7 +296,7 @@ export function registerDomainCommands(cli: ZeleCli) {
 
       const running = await saveDomainSetup({ domain, state: { status: 'running' } })
       if (running instanceof Error) out.fail(running)
-      const result = await setupDomain({ out, ctx, domain, address, mode, receiveOnly: Boolean(options.receiveOnly), saved })
+      const result = await setupDomain({ out, ctx, domain, address, mode, receiveOnly: Boolean(options.receiveOnly), forward, saved })
       if (result instanceof Error) {
         const recorded = await saveDomainSetup({ domain, state: { status: 'failed', error: result.message } })
         if (recorded instanceof Error) out.hint(recorded.message)
@@ -291,6 +310,7 @@ export function registerDomainCommands(cli: ZeleCli) {
       out.hint(`List mail: zele mail list --account ${address}`)
       out.hint(`Send: zele mail send --account ${address} --to someone@example.com --subject Hi --body Hello`)
       if (result.sending === 'created') out.hint(`Sending DNS records can take a few minutes. Check: zele domain status ${domain}`)
+      if (forward?.length) out.hint('Cloudflare forwards only to verified destination addresses. Add and verify each one in the dashboard: Email > Email Routing > Destination addresses. Until then that forward fails and the mail is only stored.')
     })
 
   cli
@@ -396,6 +416,9 @@ export function registerDomainCommands(cli: ZeleCli) {
       if (gateway instanceof Error) out.fail(gateway)
       const passwords = await deleteAppPasswords({ cf, accountId: tokens.accountId, domain })
       if (passwords instanceof Error) out.fail(passwords)
+      // Or a later setup of the domain would quietly forward to the old addresses again.
+      const forward = await writeForward({ cf, accountId: tokens.accountId, domain, addresses: [] })
+      if (forward instanceof Error) out.fail(forward)
       const deleted = options.deleteMail ? await deleteDomainMail({ cf, accountId: tokens.accountId, domain }) : 0
       if (deleted instanceof Error) out.fail(deleted)
       const removed = await removeCloudflareAccount(account.email)

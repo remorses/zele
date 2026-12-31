@@ -204,6 +204,15 @@ zele domain status example.com
 zele domain list
 ```
 
+**Forward a copy** of every received mail to other inboxes, for example your Gmail or a teammate. The Worker stores the mail first, then forwards it, so replies through zele still work:
+
+```bash
+zele domain setup example.com --forward me@gmail.com --forward team@outlook.com
+zele domain setup example.com --no-forward   # stop forwarding, stored mail stays
+```
+
+Cloudflare forwards only to **verified destination addresses**: add each one once in the dashboard (Email > Email Routing > Destination addresses). Until it is verified, that forward fails and the mail is only stored. `--forward` replaces the list; reruns without it keep the list. `zele domain status` shows it.
+
 Run **`zele domain setup <domain>` again** after a zele upgrade to update the Worker. Reruns keep the live routing mode, so address-only routing never widens to catch-all; `--catch-all` switches back. Keep `--receive-only` on reruns of receive-only domains (`domain status` prints the right command). Setup refuses to downgrade a newer Worker. On a second machine, run setup for a separate OAuth grant instead of copying Cloudflare credentials.
 
 `zele domain remove <domain>` stops zele routing and removes the local account. Mail stays in R2 unless you pass `--delete-mail`. The shared Worker, bucket, DNS records, and Email Sending configuration stay.

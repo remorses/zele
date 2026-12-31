@@ -1,6 +1,6 @@
 // zele-domain-mail: the Worker zele deploys to the user's own Cloudflare account.
 //
-//   email()   stores every routed message in R2 (always on).
+//   email()   stores every routed message in R2 (always on), then forwards it to .zele-forward/<domain>.
 //   fetch()   the API of the zele mail gateway, for IMAP and SMTP in mail apps. It answers only after
 //             `zele domain imap enable` added the IMAP bindings and a zele-mail.<domain> custom domain.
 //

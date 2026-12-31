@@ -3,6 +3,7 @@
 //
 //   <domain>/<mailbox>/<folder>/<stamp>.<index>      one raw message (.eml)
 //   .zele-auth/<domain>/<mailbox>/<id>               one app password hash (IMAP/SMTP gateway)
+//   .zele-forward/<domain>                           addresses that also get every received mail
 //
 // No Node, Cloudflare or network imports here: this file runs in Node, Bun and workerd.
 
@@ -197,6 +198,45 @@ export function rawHeaderGetter(raw: string): (name: string) => string | undefin
     const line = lines.find((l) => l.slice(0, l.indexOf(':')).trim().toLowerCase() === name)
     return line?.slice(line.indexOf(':') + 1).trim()
   }
+}
+
+// ---------------------------------------------------------------------------
+// Forwarding: the Worker stores received mail, then forwards it to these addresses
+// ---------------------------------------------------------------------------
+
+const FORWARD_PREFIX = '.zele-forward/'
+export const MAX_FORWARD_ADDRESSES = 10
+const FORWARD_ADDRESS_PATTERN = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/
+
+/** Stored in R2 at forwardKey(). Written by the CLI, read by the Worker on every received mail. */
+export type ForwardRecord = { v: 1; to: string[] }
+
+export function forwardKey(domain: string): string {
+  return FORWARD_PREFIX + domain
+}
+
+/**
+ * Forward addresses, lowercased and deduplicated. An address on the domain itself is refused:
+ * it would route back to the Worker and loop.
+ */
+export function normalizeForwardAddresses({ domain, addresses }: { domain: string; addresses: string[] }): string[] | Error {
+  const unique = [...new Set(addresses.flatMap((a) => a.split(',')).map((a) => a.trim().toLowerCase()).filter(Boolean))]
+  const invalid = unique.find((a) => !FORWARD_ADDRESS_PATTERN.test(a))
+  if (invalid) return new Error(`"${invalid}" is not an email address`)
+  const looping = unique.find((a) => a.endsWith(`@${domain}`))
+  if (looping) return new Error(`${looping} is on ${domain}: forwarding to it would loop. Forward to an address on another domain.`)
+  if (unique.length > MAX_FORWARD_ADDRESSES) return new Error(`At most ${MAX_FORWARD_ADDRESSES} forward addresses`)
+  return unique
+}
+
+/** Addresses of a stored record. A malformed record forwards to nobody, never breaks receiving. */
+export function parseForwardRecord({ domain, text }: { domain: string; text: string }): string[] {
+  const parsed = errore.try(() => JSON.parse(text) as { v?: unknown; to?: unknown })
+  if (parsed instanceof Error || parsed?.v !== 1 || !Array.isArray(parsed.to)) return []
+  const to: unknown[] = parsed.to
+  if (!to.every((a): a is string => typeof a === 'string')) return []
+  const addresses = normalizeForwardAddresses({ domain, addresses: to })
+  return addresses instanceof Error ? [] : addresses
 }
 
 // ---------------------------------------------------------------------------

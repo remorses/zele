@@ -18,7 +18,7 @@ function rawMessage({ subject, id }: { subject: string; id: string }) {
 async function deliver(subject: string) {
   const raw = rawMessage({ subject, id: crypto.randomUUID() })
   await receiveEmail(
-    { from: 'bounce@example.org', to: address, headers: new Headers({ from: 'Ada <ada@example.org>', to: address, subject }), raw: new Response(raw).body!, setReject: () => {} },
+    { from: 'bounce@example.org', to: address, headers: new Headers({ from: 'Ada <ada@example.org>', to: address, subject }), raw: new Response(raw).body!, setReject: () => {}, forward: async () => {} },
     env,
   )
 }
@@ -59,7 +59,7 @@ test('gateway API flow', async () => {
   expect((await worker.fetch(new Request('https://x/rpc', { method: 'POST', headers: basic('short'), body: '{"op":"folders"}' }))).status).toBe(401)
   const spaced = await worker.fetch(new Request('https://x/rpc', { method: 'POST', headers: basic(generated.password.toUpperCase().replaceAll('-', ' ')), body: '{"op":"folders"}' }))
   expect(spaced.status).toBe(200)
-  expect(spaced.headers.get('x-zele-worker')).toBe('7')
+  expect(spaced.headers.get('x-zele-worker')).toBe('8')
 
   // Mail that exists when IMAP is turned on counts as read.
   const first = await rpc({ op: 'folders' })

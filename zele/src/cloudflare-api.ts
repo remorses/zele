@@ -39,10 +39,13 @@ import {
   appPasswordPrefix,
   decodeMailbox,
   encodeMailbox,
+  forwardKey,
   generateAppPassword,
   hashAppSecret,
   parseAppPasswordKey,
+  parseForwardRecord,
   type AppPasswordRecord,
+  type ForwardRecord,
 } from './mail-keys.js'
 import { createPkce, waitForOAuthCode, type BrowserAuthOptions, type LoopbackRedirect } from './oauth-callback-server.js'
 
@@ -62,7 +65,7 @@ const BUCKET_MARKER_KEY = '.zele'
  * Bump only when WORKER_JS changes (domain-worker/ builds it). Setup redeploys older Workers and
  * refuses to downgrade newer ones. Keep ZELE_WORKER_VERSION in domain-worker/wrangler.jsonc the same.
  */
-export const WORKER_VERSION = 7
+export const WORKER_VERSION = 8
 const WORKER_VERSION_BINDING = 'ZELE_WORKER_VERSION'
 const WORKER_COMPATIBILITY_DATE = '2026-11-01'
 
@@ -524,6 +527,37 @@ export async function deleteAppPasswords({ cf, accountId, domain, ids }: { cf: C
   return doomed
 }
 
+// ---------------------------------------------------------------------------
+// Forwarding: the Worker reads .zele-forward/<domain> on every received mail
+// ---------------------------------------------------------------------------
+
+/** Forward addresses of the domain, empty when forwarding is off. */
+export async function readForward({ cf, accountId, domain }: { cf: Cloudflare; accountId: string; domain: string }): Promise<string[] | CloudflareApiError | CloudflareAuthError> {
+  const record = await cfFind({
+    action: 'R2 read',
+    domain,
+    run: () => cf.r2.buckets.objects.get(forwardKey(domain), { account_id: accountId, bucket_name: BUCKET_NAME }).then((response) => response.text()),
+  })
+  if (record instanceof Error) return record
+  return record === null ? [] : parseForwardRecord({ domain, text: record })
+}
+
+/** Replaces the forward addresses. An empty list deletes the record, which turns forwarding off. */
+export async function writeForward({ cf, accountId, domain, addresses }: { cf: Cloudflare; accountId: string; domain: string; addresses: string[] }) {
+  const key = forwardKey(domain)
+  if (addresses.length === 0) {
+    const removed = await cfFind({ action: 'R2 delete', domain, run: () => cf.r2.buckets.objects.delete(key, { account_id: accountId, bucket_name: BUCKET_NAME }) })
+    return removed instanceof Error ? removed : null
+  }
+  const record: ForwardRecord = { v: 1, to: addresses }
+  const stored = await cfCall({
+    action: 'R2 write',
+    domain,
+    run: () => cf.r2.buckets.objects.upload(key, JSON.stringify(record), { account_id: accountId, bucket_name: BUCKET_NAME }, { headers: { 'content-type': 'application/json' } }),
+  })
+  return stored instanceof Error ? stored : null
+}
+
 /** Onboards the domain for Email Sending. Cloudflare adds the DKIM, SPF and bounce records itself. */
 export async function ensureSending({ cf, zoneId, domain }: { cf: Cloudflare; zoneId: string; domain: string }): Promise<StepResult | CloudflareApiError | CloudflareAuthError> {
   const list = await cfCall({ action: 'Email Sending lookup', domain, run: () => cf.emailSending.subdomains.list({ zone_id: zoneId }) })
@@ -675,6 +709,8 @@ export interface DomainStatus {
   receiving: string
   /** Mail apps over the IMAP/SMTP gateway: "off", or "on" with the host mail apps use. */
   imap: string
+  /** Addresses on another domain that also get every received mail. */
+  forward: string[]
   /** Addresses that have stored mail, each a separate mailbox. */
   mailboxes: string[]
 }
@@ -688,7 +724,7 @@ export async function domainStatus({ cf, accountId, zoneId, zoneName, domain, ad
   domain: string
   address: string
 }) {
-  const [deployed, sending, routing, catchAll, rules, mailboxes, gateway] = await Promise.all([
+  const [deployed, sending, routing, catchAll, rules, mailboxes, gateway, forward] = await Promise.all([
     deployedWorker({ cf, accountId, domain }),
     cfCall({ action: 'Email Sending lookup', domain, run: () => cf.emailSending.subdomains.list({ zone_id: zoneId }) }),
     cfCall({ action: 'Email Routing lookup', domain, run: () => cf.emailRouting.get({ zone_id: zoneId }) }),
@@ -696,8 +732,10 @@ export async function domainStatus({ cf, accountId, zoneId, zoneName, domain, ad
     listRoutingRules({ cf, zoneId, domain }),
     listMailboxes({ cf, accountId, domain }),
     findGatewayDomain({ cf, accountId, domain }),
+    readForward({ cf, accountId, domain }),
   ])
   if (deployed instanceof Error) return deployed
+  if (forward instanceof Error) return forward
   const version = deployed?.version ?? null
   if (mailboxes instanceof Error) return mailboxes
   if (sending instanceof Error) return sending
@@ -733,6 +771,7 @@ export async function domainStatus({ cf, accountId, zoneId, zoneName, domain, ad
     sending: !subdomain ? 'off (domain not onboarded)' : subdomain.enabled ? 'ready' : 'pending DNS',
     receiving,
     imap,
+    forward,
     mailboxes: mailboxes.map((m) => `${decodeMailbox(m)}@${domain}`),
   }
   return status
