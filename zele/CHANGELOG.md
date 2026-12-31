@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.17.0
+
+1. **Follow new mail without losing any.** `zele mail watch` prints the whole batch of new emails (mail a few seconds apart comes out together), then a `cursor` and the exact `next` command. Run `next` to keep watching: `--after` replays every email that arrived since, also while no command ran or after a shell timeout killed a run. The cursor is also printed as a hint as soon as watching starts.
+
+   ```bash
+   zele mail watch --account me@example.com --account example.org
+   zele mail watch --account me@example.com --account example.org --after eyJrM2h...
+   ```
+
+   The cursor comes from the provider (Gmail history, IMAP UIDs, custom-domain R2 keys, zele.sh), so zele stores nothing. When Gmail history expired or an IMAP folder was renumbered, the output lists it under `gaps`. Each item has `account`, `folder`, `thread_id`, `from`, `to`, `subject`, `date`, `snippet` and the `read` command to run next.
+
+2. **MCP event `mail.received`.** `zele mcp` serves new mail as an MCP event (protocol 2026-07-28), so clients such as OpenCode automations wake an agent on new mail. A subscription picks one account, several or all, plus `folder` and `filter`, and resumes from its cursor. It returns the same mail and payload as `mail watch`. Older MCP clients still get the tools.
+
+3. **Forward custom-domain mail to other inboxes.** The Worker stores every mail in R2 first, then forwards a copy, so you keep reading in Gmail or share an address with a teammate while zele still sees every message:
+
+   ```bash
+   zele domain setup example.com --forward me@gmail.com --forward team@outlook.com
+   zele domain setup example.com --no-forward
+   ```
+
+   Each address must be a verified destination address in Cloudflare Email Routing. Reruns without `--forward` keep the list, and `zele domain status` shows it. When setup stops because an existing routing rule sends the mail elsewhere, the error now names that target and gives the steps to move the rule to zele. This deploys Worker v11: run `zele domain setup <domain>` once after updating.
+
+4. **Breaking: unknown `--account` is an error.** An address that matches no account now fails and names the address, in every command, also when the other addresses are valid.
+
 ## 0.16.0
 
 1. **Track unread mail on your own domain.** New deliveries start unread. Read flags follow messages across machines, folders and optional IMAP apps. Reading or replying from the CLI leaves the flag unchanged.
